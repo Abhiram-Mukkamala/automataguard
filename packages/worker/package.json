@@ -1,0 +1,10 @@
+{
+  "name": "@automataguard/worker",
+  "version": "2.0.0",
+  "description": "AutomataGuard v2 Cloudflare Worker Gateway for Agentic DLP",
+  "main": "src/index.ts",
+  "type": "module",
+  "dependencies": {
+    "@automataguard/core": "*"
+  }
+}
