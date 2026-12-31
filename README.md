@@ -7,7 +7,7 @@
 
 **A zero-runtime-dependency TypeScript formal-automata regex engine, ReDoS analysis and repair workbench, and streaming PII/secret guardrail for LLM and MCP pipelines.**
 
-Built for the **KUG Pune Secret Santa Hackathon**. Core pattern matching avoids native JavaScript `RegExp`; CI enforces this invariant.
+**AutomataGuard is built as a standalone formal-automata security engine.** Core pattern matching avoids native JavaScript `RegExp`; CI enforces this invariant.
 
 > **Deployment:** Live Vercel edge deployment: [https://automataguard.vercel.app](https://automataguard.vercel.app) (Cloudflare Workers is also supported as a secondary edge target via `wrangler.jsonc`).
 

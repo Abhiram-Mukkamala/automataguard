@@ -1,6 +1,5 @@
 # AutomataGuard v2 — Project Requirements and Truth Status
 
-**Event:** KUG Pune Secret Santa Hackathon
 **Category:** Open Innovation — Developer Security, Formal Automata, and AI Streaming DLP
 **Document status:** source-grounded v2.0 cut-line
 
@@ -75,9 +74,9 @@ The AEAD vault and audit ledger use Web Crypto primitives. The Worker’s ledger
 | AES-GCM and Ed25519 primitives | **Implemented & verified** in the core vault/ledger tests; this is not a claim of persistent, authenticated, multi-tenant audit storage |
 | Raw PII handling | **Scoped:** the Worker redaction response includes `originalValue`, and its ledger currently uses the placeholder token as `blindedFingerprint`. Do not describe every Worker audit field as an HMAC blinded fingerprint |
 
-The Worker has no authentication/authorization layer and uses `Access-Control-Allow-Origin: *`. Production multi-tenant isolation, persistent audit retention, and authenticated proof-bundle access are post-hackathon hardening work.
+The Worker has no authentication/authorization layer and uses `Access-Control-Allow-Origin: *`. Production multi-tenant isolation, persistent audit retention, and authenticated proof-bundle access are planned future hardening work.
 
-## 6. Explicit non-goals / post-hackathon scope
+## 6. Explicit non-goals / future scope
 
 The following are **not implemented** in v2.0 and must not be presented as shipped capabilities:
 
