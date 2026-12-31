@@ -1,79 +1,77 @@
 # AutomataGuard v2
 
+[![CI](https://github.com/Abhiram-Mukkamala/automataguard/actions/workflows/ci.yml/badge.svg)](https://github.com/Abhiram-Mukkamala/automataguard/actions/workflows/ci.yml)
+[![Zero Native RegExp](https://img.shields.io/badge/Zero%20Native%20RegExp-24%2F24%20core%20files-brightgreen)](#)
+[![Tests](https://img.shields.io/badge/Tests-169%20passing-brightgreen)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **A zero-runtime-dependency TypeScript formal-automata regex engine, ReDoS analysis and repair workbench, and streaming PII/secret guardrail for LLM and MCP pipelines.**
 
-Built for the **KUG Pune Secret Santa Hackathon** (Open Innovation), following the `build-your-own-x` engineering ethos. Core pattern matching avoids native JavaScript `RegExp`; CI enforces this invariant.
+Built for the **KUG Pune Secret Santa Hackathon**. Core pattern matching avoids native JavaScript `RegExp`; CI enforces this invariant.
 
-> **Deployment:** Cloudflare Workers configuration is provided in [`wrangler.jsonc`](wrangler.jsonc). A live demo URL will be added after deployment.
->
-> **Project research:** [`docs/PRD.md`](docs/PRD.md) · **Engineering plan:** [`PLAN.md`](PLAN.md) · **Security policy:** [`SECURITY.md`](SECURITY.md)
+> **Deployment:** Cloudflare Workers configuration is provided in [`wrangler.jsonc`](wrangler.jsonc). Live demo: [https://automataguard.wind-board.workers.dev](https://automataguard.wind-board.workers.dev)
 
----
-
-## Why AutomataGuard Exists
-
-1. **Single-threaded ReDoS exposure:** Backtracking regex engines can stall on polynomial- or exponential-time patterns. AutomataGuard analyzes ambiguity and matches through bounded automata rather than using native regex for core matching.
-2. **Streaming redaction gaps:** Per-chunk scanning can miss secrets split across 1-byte Server-Sent Events (SSE) chunks. Blind fixed-tail buffers can delay safe output; AutomataGuard uses active DFA state to keep holdback tied to candidate prefixes.
-3. **Adversarial and protocol bypasses:** Invisible Unicode characters, split JSON escapes, and token hydration inside Markdown links/images or HTML attributes can evade naive filters. The canonicalizer also preserves configured Indic Virama joiners instead of indiscriminately stripping ZWNJ/ZWJ.
+**Direct Links:** [docs/PRD.md](docs/PRD.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/TECHNICAL_REFERENCE.md](docs/TECHNICAL_REFERENCE.md) · [docs/USAGE.md](docs/USAGE.md) · [PLAN.md](PLAN.md) · [SECURITY.md](SECURITY.md)
 
 ---
 
-## What Is in `packages/core/`
+## What
+- **Formal automata core:** recursive-descent AST parsing, Unicode minterms, Thompson NFA, PikeVM, and a bounded Lazy-DFA with PikeVM fallback in `packages/core/src/regex/compiler.ts`.
+- **ReDoS workbench:** step-counted Spencer VM, product-NFA ambiguity analysis, AST repair, and Hopcroft equivalence proofs in `packages/core/src/regex/`.
+- **Streaming DLP building blocks:** incremental redaction, JSON escape framing, Markdown/HTML exfiltration guarding, mathematical validators, allowlisting, and heuristic token scoring in `packages/core/src/stream/redactor.ts` and `packages/core/src/detectors/ruleset.ts`.
+- **Evidence artifacts:** ephemeral AES-GCM vault, Ed25519 hash-chained audit ledger, and SARIF 2.1.0 export in `packages/core/src/vault/audit.ts` and `packages/core/src/sarif/exporter.ts`.
+- **Deployable surfaces:** a Cloudflare Worker in `packages/worker/src/index.ts`, a browser workbench in `src/ui`, and a limited JDK 17 Kotlin SDK in `sdk/kotlin/README.md`.
 
-Core is pure TypeScript with no runtime npm dependencies. Pattern compilation and matching use the custom automata implementation; `npm run verify:no-regexp` checks `packages/core/src/` for native regex usage.
+## Why
+1. **ReDoS on single-threaded runtimes:** adversarial nested patterns can cause catastrophic backtracking; AutomataGuard provides an automaton-based matching path and an explicit ReDoS proof lab.
+2. **Split-chunk leakage and blind buffering:** one-code-point streaming tests compare final output with batch scanning, while the redactor ties holdback to active candidates rather than a fixed 256-character tail.
+3. **Protocol and Unicode bypasses:** the repository includes scoped shadow canonicalization, bounded recursive decoding, JSON escape handling, ContextJ preservation, and Markdown/HTML token-hydration blocking.
 
-- **Formal automata (`packages/core/src/regex/`):**
-  - Recursive-descent regex AST parser with bounded parsing and rejection of non-regular backreferences.
-  - Disjoint Unicode minterm partitioning, Thompson NFA, and a Lazy-DFA with an 8,192-state cap and PikeVM fallback when the cache saturates.
-  - Step-counted Spencer VM, product-NFA ambiguity analysis, AST-based repair transformations, and Hopcroft DFA minimization with symmetric-difference equivalence checking. State/BFS caps report an unverifiable result rather than claiming equivalence.
-- **Streaming and protocol guards (`packages/core/src/stream/`):**
-  - DFA-guided streaming redaction that flushes at idle boundaries without a fixed trailing buffer.
-  - Streaming JSON/MCP lexer that tracks split escapes and provides RFC 8259 string escaping.
-  - Context-aware token detokenizer that blocks hydration inside Markdown image/link URLs and HTML tags.
-- **Canonicalization and detectors (`packages/core/src/canonical/`, `packages/core/src/detectors/`):**
-  - Unicode Tag and Variation Selector removal, selected homoglyph normalization, configured Virama-context ZWNJ/ZWJ preservation, and original-offset projection.
-  - Recursive Base64, hex, percent, and Unicode-escape decoding bounded to depth 3, a 4x expansion ratio, and a 16,384-code-unit output limit.
-  - India KYC, payment-card, IBAN, and secret rules with checksum validators; a heuristic morpheme-based token-efficiency/entropy scorer; and UUID, SHA digest, SRI, semver, and example-key allowlisting.
-- **Vault, audit, and SARIF (`packages/core/src/vault/`, `packages/core/src/sarif/`):**
-  - Ephemeral Web Crypto AES-256-GCM vault with a non-extractable encryption key and session/boundary-bound additional authenticated data.
-  - SHA-256 hash-chained, Ed25519-signed audit ledger with signature verification and OASIS SARIF 2.1.0 export. Findings and audit exports use metadata and blinded identifiers rather than original values.
+## Where
+| Area | Source of truth |
+| --- | --- |
+| Shared contracts and public barrel | [`packages/core/src/types.ts`](packages/core/src/types.ts), [`packages/core/src/index.ts`](packages/core/src/index.ts) |
+| Regex engine and proofs | [`packages/core/src/regex/index.ts`](packages/core/src/regex/index.ts) |
+| Canonicalization and detectors | [`packages/core/src/canonical/shadow.ts`](packages/core/src/canonical/shadow.ts), [`packages/core/src/detectors/checksums.ts`](packages/core/src/detectors/checksums.ts) |
+| Streaming and protocol guards | [`packages/core/src/stream/json-lexer.ts`](packages/core/src/stream/json-lexer.ts), [`packages/core/src/stream/markdown-guard.ts`](packages/core/src/stream/markdown-guard.ts) |
+| Worker gateway | [`packages/worker/src/index.ts`](packages/worker/src/index.ts), [`wrangler.jsonc`](wrangler.jsonc) |
+| Tests and frozen vectors | [`tests/core/automata.test.ts`](tests/core/automata.test.ts), [`tests/fixtures/eval-40.json`](tests/fixtures/eval-40.json) |
+| UI and static security headers | [`src/ui/index.html`](src/ui/index.html), [`src/ui/public/_headers`](src/ui/public/_headers) |
+| Kotlin SDK | [`sdk/kotlin/src/main/kotlin/dev/automataguard/AutomataGuard.kt`](sdk/kotlin/src/main/kotlin/dev/automataguard/AutomataGuard.kt) |
 
----
+## How
 
-## Repository Layout
-
-```text
-├── docs/PRD.md                  # Project research, threat model, and requirements
-├── PLAN.md                      # Architecture, invariants, and acceptance criteria
-├── SECURITY.md                  # Security policy and reporting guidance
-├── wrangler.jsonc               # Cloudflare Worker and SPA asset configuration
-├── packages/
-│   ├── core/                    # Zero-runtime-dependency TypeScript engine and guards
-│   └── worker/                  # Cloudflare Worker API proxy
-├── src/ui/                      # Three-pane technical workbench
-├── scripts/verify-no-regexp.mjs # Core native-RegExp invariant check
-└── tests/                       # Unit, evaluation, and witness tests
-```
-
-## Development
-
-Requires Node.js 22 or later.
-
+### 3-Command Skeptical Evaluator Check
+Run from the repository root:
 ```sh
-npm install
-npm run dev
-```
-
-Available root scripts, as defined in `package.json`:
-
-```sh
-npm run typecheck
-npm test
 npm run verify:no-regexp
-npm run build
-npm run deploy
+npm test
+npm run bench
+```
+Live smoke-test command:
+```sh
+node scripts/smoke-live.mjs https://automataguard.wind-board.workers.dev
 ```
 
-`npm run deploy` builds the Vite app and invokes `wrangler deploy`; configure Cloudflare credentials before using it.
+### Measured Benchmarks (Local Node Run)
+| Benchmark | Result | p50 Latency | p95 Latency |
+| :--- | :--- | ---: | ---: |
+| Safe Prose Stream Holdback (14 delimiter chunks x 200 runs) | `0 chars` held (vs `256 chars` blind buffer) | 0.351 ms | 0.688 ms |
+| Adversarial ReDoS `(a+)+$` (n=31, Lazy-DFA) | Linear pass (0 catastrophic backtracks) | 0.059 ms | 0.201 ms |
+| 1-Byte SSE Split Invariance (`eval-40.json`) | `40/40` byte-identical to batch | 1.760 ms | 4.107 ms |
 
-**Current test baseline:** `npm test` — **169 tests passed across 15 test files**.
+## Kotlin / JVM SDK (`sdk/kotlin/`)
+A limited Kotlin/JVM implementation provides check-digit validators, streaming prefix buffering, a Ktor interceptor, and shared `eval-40.json` conformance tests. See [sdk/kotlin/README.md](sdk/kotlin/README.md) for details.
+
+## Honest Limitations
+Tier 1 contextual fusion, Tier 2 ONNX/Rampart, MCP provenance enforcement, full Kotlin parity, and production multi-tenant audit isolation are **not implemented** in v2.0. The Worker has no authentication layer and does not itself set the SPA CSP headers. Read [`docs/PRD.md`](docs/PRD.md) and [`docs/TECHNICAL_REFERENCE.md`](docs/TECHNICAL_REFERENCE.md) before making security or compliance claims.
+
+## Documentation Map
+- [`docs/PRD.md`](docs/PRD.md) — problem, implemented/verified status, and explicit non-goals
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — execution graph, constants, data contracts, Worker routes, and trust boundaries
+- [`docs/TECHNICAL_REFERENCE.md`](docs/TECHNICAL_REFERENCE.md) — every core/Worker/SDK file’s APIs, algorithms, complexity, failures, and test links
+- [`docs/USAGE.md`](docs/USAGE.md) — installation, imports, deployment, Kotlin, and the Atomic Evaluator Verification Playbook
+- [`docs/DEMO_SCRIPT.md`](docs/DEMO_SCRIPT.md) — 90-second recording cue sheet
+- [`PLAN.md`](PLAN.md) — original engineering plan; source-grounded docs take precedence
+- [`SECURITY.md`](SECURITY.md) — vulnerability reporting and security policy
+- [`sdk/kotlin/README.md`](sdk/kotlin/README.md) — Kotlin conformance commands and SDK scope
