@@ -6,7 +6,7 @@ This document maps the exact exported structures of `packages/core/src/` as veri
 
 - **`parser.ts` (`parseRegex`)**: Recursive-descent AST parser.
   - **Complexity:** $O(N)$.
-  - **Constraints:** Max depth 100, explicitly rejects backreferences (`\1`) and nested lookarounds.
+  - **Constraints:** Default max AST depth 64 (`maxAstDepth`); explicitly rejects backreferences (`\1`) and nested lookarounds.
   - **Tests:** `tests/core/parser.test.ts`.
 
 - **`minterms.ts` (`computeMinterms`)**: Computes disjoint Unicode code point equivalence classes.
@@ -34,7 +34,7 @@ This document maps the exact exported structures of `packages/core/src/` as veri
   - **Tests:** `tests/core/redos-and-proofs.test.ts`.
 
 - **`hopcroft.ts` (`proveEquivalence`)**: Hopcroft's algorithm for DFA minimization and symmetric-difference language comparison.
-  - **Constraints:** Bound by 8,192 state cap (`MAX_DFA_STATES`). State exhaustion yields `equivalent: false` with an unverifiable reason.
+  - **Constraints:** Determinization capped at 4,096 states (`MAX_DFA_STATES`); product-DFA BFS capped at 50,000 states (`MAX_PRODUCT_BFS_STATES`). Cap exhaustion yields `equivalent: false` with an `UNVERIFIABLE` reason.
   - **Tests:** `tests/core/redos-and-proofs.test.ts`.
 
 ## 2. Canonicalizer and Decoders (`packages/core/src/canonical/`)
