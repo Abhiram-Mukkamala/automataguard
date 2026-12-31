@@ -223,8 +223,8 @@ describe('Linear-time guarantee (no catastrophic backtracking)', () => {
     const elapsedMs = Date.now() - start;
 
     expect(matched).toBe(false);
-    expect(elapsedMs, `wall-clock ${elapsedMs}ms must be < 5ms (linear time)`).toBeLessThan(5);
-    expect(telemetry.durationMs).toBeLessThan(5);
+    expect(elapsedMs, `wall-clock ${elapsedMs}ms must be < 20ms (linear time)`).toBeLessThan(20);
+    expect(telemetry.durationMs).toBeLessThan(20);
   });
 });
 

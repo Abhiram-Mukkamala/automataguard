@@ -7,7 +7,7 @@ import { cloudflare } from '@cloudflare/vite-plugin';
 
 const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   root: path.resolve(projectRoot, 'src/ui'),
   server: {
     fs: {
@@ -17,18 +17,18 @@ export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
-    cloudflare({
+    ...(command === 'serve' ? [cloudflare({
       config: (loadedConfig) => ({
         ...loadedConfig,
         worker: {
           ...loadedConfig.worker,
-          name: 'automataguard-worker',
+          name: 'automataguard',
           compatibilityDate: '2026-12-31',
           compatibilityFlags: ['nodejs_compat'],
           entrypoint: path.resolve(projectRoot, 'packages/worker/src/index.ts'),
         },
       }),
-    }),
+    })] : []),
   ],
   resolve: {
     alias: {
@@ -37,7 +37,8 @@ export default defineConfig({
   },
   build: {
     outDir: path.resolve(projectRoot, 'dist'),
+    emptyOutDir: true,
     target: 'es2022',
     sourcemap: false,
   },
-});
+}));

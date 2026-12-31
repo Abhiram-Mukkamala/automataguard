@@ -1,8 +1,0 @@
-name = "automataguard-gateway"
-main = "src/index.ts"
-compatibility_date = "2026-12-31"
-compatibility_flags = ["nodejs_compat"]
-
-[vars]
-ENVIRONMENT = "production"
-DEFAULT_ACTION = "redact"

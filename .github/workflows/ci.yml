@@ -18,7 +18,10 @@ jobs:
           node-version: 22
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
+
+      - name: Verify no native RegExp
+        run: npm run verify:no-regexp
 
       - name: Typecheck
         run: npm run typecheck
@@ -26,5 +29,5 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Verify no native RegExp
-        run: npm run verify:no-regexp
+      - name: Build
+        run: npm run build
