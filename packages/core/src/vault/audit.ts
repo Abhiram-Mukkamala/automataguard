@@ -71,7 +71,7 @@ export class AuditLedger {
     // Sign entry hash with Ed25519
     const sigBytes = await crypto.subtle.sign(
       { name: 'Ed25519' },
-      this.keyPair!.privateKey,
+      this.requireKeyPair().privateKey,
       enc.encode(entryHashHex),
     );
 
@@ -95,7 +95,7 @@ export class AuditLedger {
    */
   public async exportProofBundle(): Promise<AuditProofBundle> {
     await this.init();
-    const publicKeyJwk = await crypto.subtle.exportKey('jwk', this.keyPair!.publicKey);
+    const publicKeyJwk = await crypto.subtle.exportKey('jwk', this.requireKeyPair().publicKey);
 
     return {
       version: 'automataguard-audit-v1',
@@ -171,7 +171,7 @@ export class AuditLedger {
         const sigValid = await crypto.subtle.verify(
           { name: 'Ed25519' },
           publicKey,
-          sigBytes,
+          new Uint8Array(sigBytes).buffer,
           enc.encode(entry.entryHashHex),
         );
 
@@ -192,12 +192,12 @@ export class AuditLedger {
         verifiedCount: bundle.entries.length,
         firstTamperedSeq: null,
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       return {
         valid: false,
         verifiedCount: 0,
         firstTamperedSeq: 0,
-        reason: `Audit bundle verification error: ${err.message}`,
+        reason: `Audit bundle verification error: ${errorMessage(err)}`,
       };
     }
   }
@@ -208,7 +208,7 @@ export class AuditLedger {
 
   private static canonicalizePayloadStatic(payload: AuditEventPayload): string {
     const sortedKeys = Object.keys(payload).sort() as (keyof AuditEventPayload)[];
-    const obj: Record<string, any> = {};
+    const obj: Record<string, string | number> = {};
     for (const key of sortedKeys) {
       obj[key] = payload[key];
     }
@@ -239,4 +239,13 @@ export class AuditLedger {
     }
     return bytes;
   }
+
+  private requireKeyPair(): CryptoKeyPair {
+    if (this.keyPair === null) throw new Error('Audit signing keys were not initialized');
+    return this.keyPair;
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : 'unknown failure';
 }

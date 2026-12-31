@@ -1,12 +1,6 @@
 /**
- * @file parser.ts
- * @description Recursive-descent AST parser for regular expressions conforming to RegexAstNode contract.
- * Zero native RegExp usage.
- * Strict formal invariants:
- * - Backreferences (\1..\9) are rejected with BACKREFERENCE_UNSUPPORTED
- * - Nested lookarounds are rejected with NESTED_LOOKAROUND_UNSUPPORTED
- * - AST recursion depth > 64 is rejected with AST_DEPTH_EXCEEDED
- * - Syntax errors return SYNTAX_ERROR
+ * Recursive-descent parser for the supported regular-expression language.
+ * Backreferences and nested lookarounds are rejected before compilation.
  */
 
 import type {
@@ -17,549 +11,455 @@ import type {
   RegexAstNode,
 } from '../types.ts';
 
-export class RegexCompileError extends Error {
-  readonly offset: number;
-  readonly code: ParseErrorDetail['code'];
+const MAX_CODE_POINT = 0x10ffff;
 
-  constructor(message: string, offset: number, code: ParseErrorDetail['code'] = 'SYNTAX_ERROR') {
+class ParseFailure extends Error {
+  constructor(
+    readonly code: ParseErrorDetail['code'],
+    message: string,
+    readonly offset: number,
+  ) {
     super(message);
-    this.name = 'RegexCompileError';
-    this.offset = offset;
-    this.code = code;
+    this.name = 'ParseFailure';
   }
 }
 
-export class RegexParser {
-  private pos = 0;
-  private depth = 0;
-  private maxDepthReached = 0;
-  private inLookaround = false;
-  private readonly pattern: string;
+type EscapeValue =
+  | { readonly kind: 'literal'; readonly codePoint: number }
+  | { readonly kind: 'ranges'; readonly ranges: readonly CharRange[]; readonly negated: boolean }
+  | { readonly kind: 'anchor'; readonly anchor: 'wordBoundary' | 'nonWordBoundary' };
+
+class Parser {
+  private offset = 0;
+  private lookaroundDepth = 0;
+  private groupDepth = 0;
   private readonly maxDepth: number;
 
-  constructor(pattern: string, maxDepth = 64) {
-    this.pattern = pattern;
+  constructor(private readonly pattern: string, maxDepth: number) {
     this.maxDepth = maxDepth;
   }
 
-  public parse(): { ast: RegexAstNode; depth: number } {
-    this.pos = 0;
-    this.depth = 0;
-    this.maxDepthReached = 0;
-    this.inLookaround = false;
-
-    const ast = this.parseDisjunction();
-    if (this.pos < this.pattern.length) {
-      throw new RegexCompileError(
-        `Unexpected token '${this.pattern[this.pos]}' at position ${this.pos}`,
-        this.pos,
-        'SYNTAX_ERROR',
-      );
+  parse(): { readonly ast: RegexAstNode; readonly depth: number } {
+    const ast = this.parseAlternation();
+    if (this.offset !== this.pattern.length) {
+      this.fail('SYNTAX_ERROR', `Unexpected '${this.pattern[this.offset]}'`, this.offset);
     }
-    return { ast, depth: this.maxDepthReached };
+    const depth = this.measureDepth(ast);
+    if (depth > this.maxDepth) {
+      this.fail('AST_DEPTH_EXCEEDED', `AST depth ${depth} exceeds the limit ${this.maxDepth}`, this.offset);
+    }
+    return { ast, depth };
   }
 
-  private enter(): void {
-    this.depth++;
-    if (this.depth > this.maxDepthReached) {
-      this.maxDepthReached = this.depth;
-    }
-    if (this.depth > this.maxDepth) {
-      throw new RegexCompileError(
-        `AST recursion limit of ${this.maxDepth} exceeded`,
-        this.pos,
-        'AST_DEPTH_EXCEEDED',
-      );
-    }
+  private parseAlternation(): RegexAstNode {
+    const branches: RegexAstNode[] = [this.parseIntersection()];
+    while (this.consume('|')) branches.push(this.parseIntersection());
+    return branches.length === 1 ? branches[0] : { kind: 'alt', branches };
   }
 
-  private leave(): void {
-    this.depth--;
-  }
-
-  private parseDisjunction(): RegexAstNode {
-    this.enter();
-    const branches: RegexAstNode[] = [this.parseSequence()];
-
-    while (this.pos < this.pattern.length && this.pattern[this.pos] === '|') {
-      this.pos++; // consume '|'
-      branches.push(this.parseSequence());
+  private parseIntersection(): RegexAstNode {
+    let left = this.parseConcatenation();
+    while (this.consume('&')) {
+      const right = this.parseConcatenation();
+      left = { kind: 'intersect', left, right };
     }
-
-    this.leave();
-    if (branches.length === 1) return branches[0];
-    return this.createNode({
-      kind: 'alt',
-      branches,
-      children: branches,
-      type: 'alt',
-    });
+    return left;
   }
 
-  private parseSequence(): RegexAstNode {
-    this.enter();
-    const sequence: RegexAstNode[] = [];
-
+  private parseConcatenation(): RegexAstNode {
+    const children: RegexAstNode[] = [];
     while (
-      this.pos < this.pattern.length &&
-      this.pattern[this.pos] !== '|' &&
-      this.pattern[this.pos] !== ')'
+      this.offset < this.pattern.length &&
+      this.peek() !== ')' &&
+      this.peek() !== '|' &&
+      this.peek() !== '&'
     ) {
-      const atom = this.parseQuantifiedAtom();
-      sequence.push(atom);
+      children.push(this.parseQuantifiedAtom());
     }
-
-    this.leave();
-    if (sequence.length === 0) return this.createNode({ kind: 'empty', type: 'empty' });
-    if (sequence.length === 1) return sequence[0];
-    return this.createNode({
-      kind: 'concat',
-      children: sequence,
-      type: 'concat',
-    });
+    if (children.length === 0) return { kind: 'empty' };
+    return children.length === 1 ? children[0] : { kind: 'concat', children };
   }
 
   private parseQuantifiedAtom(): RegexAstNode {
     const atom = this.parseAtom();
+    const quantifierOffset = this.offset;
+    let min: number;
+    let max: number | null;
 
-    if (this.pos >= this.pattern.length) return atom;
-
-    const ch = this.pattern[this.pos];
-    if (ch === '*') {
-      this.pos++;
-      const lazy = this.tryConsume('?');
-      return this.createNode({
-        kind: 'repeat',
-        child: atom,
-        min: 0,
-        max: null,
-        lazy,
-        greedy: !lazy,
-        type: 'star',
-      });
-    }
-    if (ch === '+') {
-      this.pos++;
-      const lazy = this.tryConsume('?');
-      return this.createNode({
-        kind: 'repeat',
-        child: atom,
-        min: 1,
-        max: null,
-        lazy,
-        greedy: !lazy,
-        type: 'plus',
-      });
-    }
-    if (ch === '?') {
-      this.pos++;
-      const lazy = this.tryConsume('?');
-      return this.createNode({
-        kind: 'repeat',
-        child: atom,
-        min: 0,
-        max: 1,
-        lazy,
-        greedy: !lazy,
-        type: 'quest',
-      });
-    }
-    if (ch === '{') {
-      return this.parseRepetition(atom);
-    }
-
-    return atom;
-  }
-
-  private parseRepetition(atom: RegexAstNode): RegexAstNode {
-    const startPos = this.pos;
-    this.pos++; // consume '{'
-
-    const minStr = this.consumeDigits();
-    if (minStr.length === 0) {
-      this.pos = startPos;
+    if (this.consume('*')) {
+      min = 0;
+      max = null;
+    } else if (this.consume('+')) {
+      min = 1;
+      max = null;
+    } else if (this.consume('?')) {
+      min = 0;
+      max = 1;
+    } else if (this.peek() === '{') {
+      const repetition = this.parseBraceQuantifier();
+      if (repetition === null) return atom;
+      min = repetition.min;
+      max = repetition.max;
+    } else {
       return atom;
     }
-    const min = parseInt(minStr, 10);
+
+    const lazy = this.consume('?');
+    if (this.peek() === '*' || this.peek() === '+' || this.peek() === '?' || this.peek() === '{') {
+      this.fail('SYNTAX_ERROR', 'A repeated quantifier must be escaped', quantifierOffset);
+    }
+    return { kind: 'repeat', child: atom, min, max, lazy };
+  }
+
+  private parseBraceQuantifier(): { readonly min: number; readonly max: number | null } | null {
+    const start = this.offset;
+    this.offset++;
+    const minText = this.readDigits();
+    if (minText.length === 0) {
+      this.offset = start;
+      return null;
+    }
+    const min = Number(minText);
+    if (!Number.isSafeInteger(min)) this.fail('SYNTAX_ERROR', 'Quantifier minimum is too large', start);
+
     let max: number | null = min;
-
-    if (this.tryConsume(',')) {
-      const maxStr = this.consumeDigits();
-      max = maxStr.length > 0 ? parseInt(maxStr, 10) : null;
+    if (this.consume(',')) {
+      const maxText = this.readDigits();
+      max = maxText.length === 0 ? null : Number(maxText);
+      if (max !== null && !Number.isSafeInteger(max)) {
+        this.fail('SYNTAX_ERROR', 'Quantifier maximum is too large', start);
+      }
     }
-
-    if (!this.tryConsume('}')) {
-      throw new RegexCompileError(
-        `Unclosed quantifier repetition range '{${minStr}...' at offset ${startPos}`,
-        startPos,
-        'SYNTAX_ERROR',
-      );
-    }
-
-    const lazy = this.tryConsume('?');
-    return this.createNode({
-      kind: 'repeat',
-      child: atom,
-      min,
-      max,
-      lazy,
-      greedy: !lazy,
-      type: 'repeat',
-    });
+    if (!this.consume('}')) this.fail('SYNTAX_ERROR', 'Unclosed repetition quantifier', start);
+    if (max !== null && max < min) this.fail('SYNTAX_ERROR', 'Quantifier maximum is less than its minimum', start);
+    return { min, max };
   }
 
   private parseAtom(): RegexAstNode {
-    if (this.pos >= this.pattern.length) {
-      return this.createNode({ kind: 'empty', type: 'empty' });
-    }
-
-    const ch = this.pattern[this.pos];
-
-    // Anchors
+    const ch = this.peek();
+    if (ch === undefined) return { kind: 'empty' };
     if (ch === '^') {
-      this.pos++;
-      return this.createNode({ kind: 'anchor', anchor: 'start', type: 'anchor' });
+      this.offset++;
+      return { kind: 'anchor', anchor: 'start' };
     }
     if (ch === '$') {
-      this.pos++;
-      return this.createNode({ kind: 'anchor', anchor: 'end', type: 'anchor' });
+      this.offset++;
+      return { kind: 'anchor', anchor: 'end' };
     }
     if (ch === '.') {
-      this.pos++;
-      return this.createNode({ kind: 'dot', type: 'dot' });
+      this.offset++;
+      return { kind: 'dot' };
     }
-
-    // Groups & Lookarounds
-    if (ch === '(') {
-      const openParenPos = this.pos;
-      this.pos++; // consume '('
-
-      if (this.tryConsume('?')) {
-        if (this.tryConsume(':')) {
-          // Non-capturing group (?:...)
-          const node = this.parseDisjunction();
-          this.expect(')');
-          return node;
-        }
-
-        // Lookarounds
-        let direction: 'ahead' | 'behind' = 'ahead';
-        let positive = true;
-
-        if (this.tryConsume('=')) {
-          direction = 'ahead';
-          positive = true;
-        } else if (this.tryConsume('!')) {
-          direction = 'ahead';
-          positive = false;
-        } else if (this.tryConsume('<=')) {
-          direction = 'behind';
-          positive = true;
-        } else if (this.tryConsume('<!')) {
-          direction = 'behind';
-          positive = false;
-        } else {
-          throw new RegexCompileError(
-            `Invalid extended group syntax at offset ${openParenPos}`,
-            openParenPos,
-            'SYNTAX_ERROR',
-          );
-        }
-
-        // HARD INVARIANT: Reject nested lookarounds
-        if (this.inLookaround) {
-          throw new RegexCompileError(
-            'Nested lookarounds are unsupported',
-            openParenPos,
-            'NESTED_LOOKAROUND_UNSUPPORTED',
-          );
-        }
-
-        this.inLookaround = true;
-        let child: RegexAstNode;
-        try {
-          child = this.parseDisjunction();
-        } finally {
-          this.inLookaround = false;
-        }
-        this.expect(')');
-
-        return this.createNode({
-          kind: 'lookaround',
-          direction,
-          positive,
-          child,
-          type: 'lookaround',
-        });
-      }
-
-      // Standard capturing group
-      const node = this.parseDisjunction();
-      this.expect(')');
-      return this.createNode({
-        kind: 'group',
-        child: node,
-        type: 'group',
-      });
-    }
-
-    // Character Class [...]
-    if (ch === '[') {
-      return this.parseCharacterClass();
-    }
-
-    // Escape Sequences
+    if (ch === '[') return this.parseCharacterClass();
+    if (ch === '(') return this.parseGroup();
     if (ch === '\\') {
-      return this.parseEscape();
+      const value = this.parseEscape();
+      if (value.kind === 'anchor') return { kind: 'anchor', anchor: value.anchor };
+      if (value.kind === 'ranges') {
+        return { kind: 'charClass', ranges: value.ranges, negated: value.negated };
+      }
+      return { kind: 'literal', codePoint: value.codePoint };
+    }
+    if (ch === ')' || ch === '|' || ch === '&' || ch === '*' || ch === '+' || ch === '?') {
+      this.fail('SYNTAX_ERROR', `Unexpected metacharacter '${ch}'`, this.offset);
+    }
+    const codePoint = this.readCodePoint();
+    return { kind: 'literal', codePoint };
+  }
+
+  private parseGroup(): RegexAstNode {
+    const open = this.offset++;
+    if (!this.consume('?')) {
+      this.enterGroup(open);
+      try {
+        const child = this.parseAlternation();
+        this.expect(')', open);
+        return { kind: 'group', child };
+      } finally {
+        this.groupDepth--;
+      }
+    }
+    if (this.consume(':')) {
+      this.enterGroup(open);
+      try {
+        const child = this.parseAlternation();
+        this.expect(')', open);
+        return child;
+      } finally {
+        this.groupDepth--;
+      }
     }
 
-    // Standard literal character
-    this.pos++;
-    return this.createNode({
-      kind: 'literal',
-      codePoint: ch.codePointAt(0)!,
-      type: 'literal',
-    });
+    let direction: 'ahead' | 'behind';
+    let positive: boolean;
+    if (this.consume('=')) {
+      direction = 'ahead';
+      positive = true;
+    } else if (this.consume('!')) {
+      direction = 'ahead';
+      positive = false;
+    } else if (this.consume('<=')) {
+      direction = 'behind';
+      positive = true;
+    } else if (this.consume('<!')) {
+      direction = 'behind';
+      positive = false;
+    } else {
+      this.fail('SYNTAX_ERROR', 'Unsupported extended group syntax', open);
+    }
+
+    if (this.lookaroundDepth > 0) {
+      this.fail('NESTED_LOOKAROUND_UNSUPPORTED', 'Nested lookarounds are unsupported', open);
+    }
+    this.lookaroundDepth++;
+    this.enterGroup(open);
+    let child: RegexAstNode;
+    try {
+      child = this.parseAlternation();
+    } finally {
+      this.lookaroundDepth--;
+      this.groupDepth--;
+    }
+    this.expect(')', open);
+    return { kind: 'lookaround', direction, positive, child };
   }
 
   private parseCharacterClass(): RegexAstNode {
-    const classStartPos = this.pos;
-    this.pos++; // consume '['
-    const negated = this.tryConsume('^');
-    const ranges: [number, number][] = [];
-
-    while (this.pos < this.pattern.length && this.pattern[this.pos] !== ']') {
-      const startCp = this.parseClassCodePoint();
-
-      if (this.tryConsume('-')) {
-        if (this.pos < this.pattern.length && this.pattern[this.pos] !== ']') {
-          const endCp = this.parseClassCodePoint();
-          ranges.push([startCp, endCp]);
-        } else {
-          ranges.push([startCp, startCp]);
-          ranges.push([0x2d, 0x2d]); // '-' literal
+    const start = this.offset++;
+    const negated = this.consume('^');
+    const ranges: CharRange[] = [];
+    while (this.offset < this.pattern.length && this.peek() !== ']') {
+      const left = this.parseClassAtom();
+      if (left.kind !== 'literal') {
+        if (this.peek() === '-') {
+          this.fail('SYNTAX_ERROR', 'A character-class escape cannot begin a range', this.offset);
         }
+        ranges.push(...this.expandClassEscape(left));
+        continue;
+      }
+
+      if (this.peek() === '-' && this.peekAt(1) !== ']' && this.peekAt(1) !== undefined) {
+        this.offset++;
+        const right = this.parseClassAtom();
+        if (right.kind !== 'literal') {
+          this.fail('SYNTAX_ERROR', 'A character-class range must end in a literal', this.offset);
+        }
+        if (right.codePoint < left.codePoint) {
+          this.fail('SYNTAX_ERROR', 'Character-class range is reversed', this.offset);
+        }
+        ranges.push([left.codePoint, right.codePoint]);
       } else {
-        ranges.push([startCp, startCp]);
+        ranges.push([left.codePoint, left.codePoint]);
       }
     }
-
-    if (!this.tryConsume(']')) {
-      throw new RegexCompileError(
-        `Unclosed character class '[' at offset ${classStartPos}`,
-        classStartPos,
-        'SYNTAX_ERROR',
-      );
-    }
-
-    return this.createNode({
-      kind: 'charClass',
-      ranges,
-      negated,
-      type: 'class',
-    });
+    if (!this.consume(']')) this.fail('SYNTAX_ERROR', 'Unclosed character class', start);
+    const merged = mergeRanges(ranges);
+    return { kind: 'charClass', ranges: merged, negated };
   }
 
-  private parseClassCodePoint(): number {
-    const ch = this.pattern[this.pos++];
-    if (ch === '\\') {
-      return this.parseEscapeCodePoint();
-    }
-    return ch.codePointAt(0)!;
+  private parseClassAtom(): EscapeValue {
+    if (this.peek() !== '\\') return { kind: 'literal', codePoint: this.readCodePoint() };
+    return this.parseEscape();
   }
 
-  private parseEscapeCodePoint(): number {
-    const esc = this.pattern[this.pos++];
-    if (esc === 'n') return 0x0a;
-    if (esc === 'r') return 0x0d;
-    if (esc === 't') return 0x09;
-    if (esc === 'v') return 0x0b;
-    if (esc === 'f') return 0x0c;
-    if (esc === '0') return 0x00;
+  private expandClassEscape(value: EscapeValue): readonly CharRange[] {
+    if (value.kind !== 'ranges') {
+      this.fail('SYNTAX_ERROR', 'Invalid character-class escape', this.offset);
+    }
+    return value.negated ? complementRanges(value.ranges) : value.ranges;
+  }
 
-    // Unicode escapes \uXXXX or \u{XXXXX}
-    if (esc === 'u') {
-      if (this.tryConsume('{')) {
-        const closeIdx = this.pattern.indexOf('}', this.pos);
-        if (closeIdx === -1) {
-          throw new RegexCompileError('Unclosed unicode escape \\u{...}', this.pos, 'SYNTAX_ERROR');
-        }
-        const hex = this.pattern.slice(this.pos, closeIdx);
-        this.pos = closeIdx + 1;
-        return parseInt(hex, 16);
+  private parseEscape(): EscapeValue {
+    const escapeOffset = this.offset++;
+    const ch = this.readCodePointCharacter();
+    if (ch === undefined) this.fail('SYNTAX_ERROR', 'Trailing escape character', escapeOffset);
+    if (ch >= '1' && ch <= '9') {
+      this.fail('BACKREFERENCE_UNSUPPORTED', `Backreference \\${ch} is unsupported`, escapeOffset);
+    }
+    if (ch === 'k' && this.peek() === '<') {
+      this.fail('BACKREFERENCE_UNSUPPORTED', 'Named backreferences are unsupported', escapeOffset);
+    }
+    if (ch === 'b') return { kind: 'anchor', anchor: 'wordBoundary' };
+    if (ch === 'B') return { kind: 'anchor', anchor: 'nonWordBoundary' };
+    if (ch === 'd') return { kind: 'ranges', ranges: [[0x30, 0x39]], negated: false };
+    if (ch === 'D') return { kind: 'ranges', ranges: [[0x30, 0x39]], negated: true };
+    if (ch === 'w') return { kind: 'ranges', ranges: wordRanges(), negated: false };
+    if (ch === 'W') return { kind: 'ranges', ranges: wordRanges(), negated: true };
+    if (ch === 's') return { kind: 'ranges', ranges: whitespaceRanges(), negated: false };
+    if (ch === 'S') return { kind: 'ranges', ranges: whitespaceRanges(), negated: true };
+    if (ch === 'x') return { kind: 'literal', codePoint: this.readFixedHex(2, escapeOffset) };
+    if (ch === 'u') return { kind: 'literal', codePoint: this.readFixedHex(4, escapeOffset) };
+    if (ch === 'n') return { kind: 'literal', codePoint: 0x0a };
+    if (ch === 'r') return { kind: 'literal', codePoint: 0x0d };
+    if (ch === 't') return { kind: 'literal', codePoint: 0x09 };
+    if (ch === 'f') return { kind: 'literal', codePoint: 0x0c };
+    if (ch === 'v') return { kind: 'literal', codePoint: 0x0b };
+    if (ch === '0') return { kind: 'literal', codePoint: 0 };
+    return { kind: 'literal', codePoint: ch.codePointAt(0) ?? 0 };
+  }
+
+  private readFixedHex(count: number, start: number): number {
+    const text = this.pattern.slice(this.offset, this.offset + count);
+    if (text.length !== count) this.fail('SYNTAX_ERROR', 'Incomplete hexadecimal escape', start);
+    let value = 0;
+    for (const ch of text) {
+      const digit = hexValue(ch);
+      if (digit < 0) this.fail('SYNTAX_ERROR', 'Invalid hexadecimal escape', start);
+      value = value * 16 + digit;
+    }
+    this.offset += count;
+    return value;
+  }
+
+  private readDigits(): string {
+    const start = this.offset;
+    while (true) {
+      const ch = this.peek();
+      if (ch === undefined || ch < '0' || ch > '9') break;
+      this.offset++;
+    }
+    return this.pattern.slice(start, this.offset);
+  }
+
+  private readCodePointCharacter(): string | undefined {
+    if (this.offset >= this.pattern.length) return undefined;
+    const cp = this.pattern.codePointAt(this.offset);
+    if (cp === undefined) return undefined;
+    const char = String.fromCodePoint(cp);
+    this.offset += char.length;
+    return char;
+  }
+
+  private readCodePoint(): number {
+    const ch = this.readCodePointCharacter();
+    return ch?.codePointAt(0) ?? 0;
+  }
+
+  private consume(text: string): boolean {
+    if (!this.pattern.startsWith(text, this.offset)) return false;
+    this.offset += text.length;
+    return true;
+  }
+
+  private expect(text: string, groupOffset: number): void {
+    if (!this.consume(text)) this.fail('SYNTAX_ERROR', 'Unclosed group', groupOffset);
+  }
+
+  private peek(): string | undefined {
+    return this.pattern[this.offset];
+  }
+
+  private peekAt(delta: number): string | undefined {
+    return this.pattern[this.offset + delta];
+  }
+
+  private enterGroup(at: number): void {
+    this.groupDepth++;
+    if (this.groupDepth > this.maxDepth) {
+      this.groupDepth--;
+      this.fail('AST_DEPTH_EXCEEDED', `AST depth exceeds the limit ${this.maxDepth}`, at);
+    }
+  }
+
+  private measureDepth(root: RegexAstNode): number {
+    let max = 0;
+    const stack: { readonly node: RegexAstNode; readonly depth: number }[] = [{ node: root, depth: 1 }];
+    while (stack.length > 0) {
+      const current = stack.pop();
+      if (current === undefined) break;
+      max = Math.max(max, current.depth);
+      if (max > this.maxDepth) return max;
+      const nextDepth = current.depth + 1;
+      switch (current.node.kind) {
+        case 'empty':
+        case 'literal':
+        case 'charClass':
+        case 'dot':
+        case 'anchor':
+          break;
+        case 'concat':
+          for (const child of current.node.children) stack.push({ node: child, depth: nextDepth });
+          break;
+        case 'alt':
+          for (const child of current.node.branches) stack.push({ node: child, depth: nextDepth });
+          break;
+        case 'repeat':
+        case 'group':
+        case 'lookaround':
+          stack.push({ node: current.node.child, depth: nextDepth });
+          break;
+        case 'intersect':
+          stack.push({ node: current.node.left, depth: nextDepth });
+          stack.push({ node: current.node.right, depth: nextDepth });
+          break;
       }
-      const hex = this.pattern.slice(this.pos, this.pos + 4);
-      this.pos += 4;
-      return parseInt(hex, 16);
     }
-
-    // Hex escape \xHH
-    if (esc === 'x') {
-      const hex = this.pattern.slice(this.pos, this.pos + 2);
-      this.pos += 2;
-      return parseInt(hex, 16);
-    }
-
-    return esc.codePointAt(0)!;
+    return max;
   }
 
-  private parseEscape(): RegexAstNode {
-    const escPos = this.pos;
-    this.pos++; // consume '\'
-    if (this.pos >= this.pattern.length) {
-      throw new RegexCompileError('Trailing backslash', escPos, 'SYNTAX_ERROR');
-    }
-    const esc = this.pattern[this.pos++];
-
-    // HARD INVARIANT: Reject backreferences (\1..\9)
-    if (esc >= '1' && esc <= '9') {
-      throw new RegexCompileError(
-        `Backreferences (\\${esc}) are forbidden to guarantee formal automata safety and ReDoS immunity.`,
-        escPos,
-        'BACKREFERENCE_UNSUPPORTED',
-      );
-    }
-
-    // Word boundaries
-    if (esc === 'b') return this.createNode({ kind: 'anchor', anchor: 'wordBoundary', type: 'anchor' });
-    if (esc === 'B') return this.createNode({ kind: 'anchor', anchor: 'nonWordBoundary', type: 'anchor' });
-
-    // Shorthands
-    if (esc === 'd') {
-      return this.createNode({
-        kind: 'charClass',
-        ranges: [[0x30, 0x39]],
-        negated: false,
-        type: 'class',
-      });
-    }
-    if (esc === 'D') {
-      return this.createNode({
-        kind: 'charClass',
-        ranges: [[0x30, 0x39]],
-        negated: true,
-        type: 'class',
-      });
-    }
-    if (esc === 'w') {
-      return this.createNode({
-        kind: 'charClass',
-        ranges: [
-          [0x30, 0x39],
-          [0x41, 0x5a],
-          [0x5f, 0x5f],
-          [0x61, 0x7a],
-        ],
-        negated: false,
-        type: 'class',
-      });
-    }
-    if (esc === 'W') {
-      return this.createNode({
-        kind: 'charClass',
-        ranges: [
-          [0x30, 0x39],
-          [0x41, 0x5a],
-          [0x5f, 0x5f],
-          [0x61, 0x7a],
-        ],
-        negated: true,
-        type: 'class',
-      });
-    }
-    if (esc === 's') {
-      return this.createNode({
-        kind: 'charClass',
-        ranges: [
-          [0x09, 0x0d],
-          [0x20, 0x20],
-        ],
-        negated: false,
-        type: 'class',
-      });
-    }
-    if (esc === 'S') {
-      return this.createNode({
-        kind: 'charClass',
-        ranges: [
-          [0x09, 0x0d],
-          [0x20, 0x20],
-        ],
-        negated: true,
-        type: 'class',
-      });
-    }
-
-    // Unicode / hex escape in atom position
-    if (esc === 'u' || esc === 'x') {
-      this.pos--; // back up to esc
-      const cp = this.parseEscapeCodePoint();
-      return this.createNode({ kind: 'literal', codePoint: cp, type: 'literal' });
-    }
-
-    // Standard control escapes
-    if (esc === 'n') return this.createNode({ kind: 'literal', codePoint: 0x0a, type: 'literal' });
-    if (esc === 'r') return this.createNode({ kind: 'literal', codePoint: 0x0d, type: 'literal' });
-    if (esc === 't') return this.createNode({ kind: 'literal', codePoint: 0x09, type: 'literal' });
-
-    return this.createNode({ kind: 'literal', codePoint: esc.codePointAt(0)!, type: 'literal' });
+  private fail(code: ParseErrorDetail['code'], message: string, offset: number): never {
+    throw new ParseFailure(code, message, offset);
   }
+}
 
-  private tryConsume(str: string): boolean {
-    if (this.pattern.startsWith(str, this.pos)) {
-      this.pos += str.length;
-      return true;
-    }
-    return false;
-  }
+function hexValue(ch: string): number {
+  const code = ch.charCodeAt(0);
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  if (code >= 0x41 && code <= 0x46) return code - 0x41 + 10;
+  if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10;
+  return -1;
+}
 
-  private expect(ch: string): void {
-    if (this.pattern[this.pos] !== ch) {
-      throw new RegexCompileError(
-        `Expected '${ch}' at offset ${this.pos}, found '${this.pattern[this.pos]}'`,
-        this.pos,
-        'SYNTAX_ERROR',
-      );
-    }
-    this.pos++;
-  }
+function wordRanges(): readonly CharRange[] {
+  return [[0x30, 0x39], [0x41, 0x5a], [0x5f, 0x5f], [0x61, 0x7a]];
+}
 
-  private consumeDigits(): string {
-    let digits = '';
-    while (this.pos < this.pattern.length && this.pattern[this.pos] >= '0' && this.pattern[this.pos] <= '9') {
-      digits += this.pattern[this.pos++];
-    }
-    return digits;
-  }
+function whitespaceRanges(): readonly CharRange[] {
+  return [[0x09, 0x0d], [0x20, 0x20], [0x00a0, 0x00a0], [0x1680, 0x1680], [0x2000, 0x200a], [0x2028, 0x2029], [0x202f, 0x202f], [0x205f, 0x205f], [0x3000, 0x3000], [0xfeff, 0xfeff]];
+}
 
-  private createNode(data: any): RegexAstNode {
-    return data as RegexAstNode;
+function mergeRanges(ranges: readonly CharRange[]): readonly CharRange[] {
+  const ordered = [...ranges].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: [number, number][] = [];
+  for (const range of ordered) {
+    const last = merged[merged.length - 1];
+    if (last !== undefined && range[0] <= last[1] + 1) last[1] = Math.max(last[1], range[1]);
+    else merged.push([range[0], range[1]]);
   }
+  return merged;
+}
+
+function complementRanges(ranges: readonly CharRange[]): readonly CharRange[] {
+  const merged = mergeRanges(ranges);
+  const output: [number, number][] = [];
+  let next = 0;
+  for (const [start, end] of merged) {
+    if (start > next) output.push([next, start - 1]);
+    next = Math.max(next, end + 1);
+    if (next > MAX_CODE_POINT) break;
+  }
+  if (next <= MAX_CODE_POINT) output.push([next, MAX_CODE_POINT]);
+  return output;
 }
 
 export function parseRegex(pattern: string, options?: CompileOptions): ParseResult {
   try {
-    const parser = new RegexParser(pattern, options?.maxAstDepth ?? 64);
-    const { ast, depth } = parser.parse();
-    return { ok: true, ast, depth };
-  } catch (err: any) {
-    if (err instanceof RegexCompileError) {
+    const maxDepth = options?.maxAstDepth ?? 64;
+    if (!Number.isSafeInteger(maxDepth) || maxDepth < 1) {
       return {
         ok: false,
-        error: {
-          code: err.code,
-          message: err.message,
-          offset: err.offset,
-        },
+        error: { code: 'AST_DEPTH_EXCEEDED', message: 'Maximum AST depth must be a positive integer', offset: 0 },
       };
+    }
+    const parsed = new Parser(pattern, maxDepth).parse();
+    return { ok: true, ast: parsed.ast, depth: parsed.depth };
+  } catch (error: unknown) {
+    if (error instanceof ParseFailure) {
+      return { ok: false, error: { code: error.code, message: error.message, offset: error.offset } };
     }
     return {
       ok: false,
-      error: {
-        code: 'SYNTAX_ERROR',
-        message: err.message || 'Syntax error',
-        offset: 0,
-      },
+      error: { code: 'SYNTAX_ERROR', message: 'Unable to parse pattern', offset: 0 },
     };
   }
 }

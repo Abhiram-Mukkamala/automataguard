@@ -1,12 +1,12 @@
 /**
  * @file lazy-dfa.ts
- * @description Minterm-compressed Lazy-DFA with 8,192-state LRU cap.
+ * @description Minterm-compressed Lazy-DFA with bounded state caching (8,192-state cap;
+ * saturation returns DEAD_STATE_ID so callers fall back to zero-backtracking PikeVM).
  * Supports DFA-state-guided 0-character idle streaming holdback.
  * Zero native RegExp usage.
  */
 
 import type { DFAState, DFAStateId, MintermPartition, NFA, NFAStateId } from '../types.ts';
-import { MintermBuilder } from './minterms.ts';
 
 const MAX_DFA_STATES = 8192;
 export const DEAD_STATE_ID = -1;
@@ -19,7 +19,11 @@ export class LazyDFA {
   public readonly startStateId: DFAStateId;
   public cacheSaturated = false;
 
-  constructor(nfa: NFA, partition: MintermPartition) {
+  constructor(
+    nfa: NFA,
+    partition: MintermPartition,
+    private readonly maxStates = MAX_DFA_STATES,
+  ) {
     this.nfa = nfa;
     this.partition = partition;
 
@@ -45,16 +49,41 @@ export class LazyDFA {
    * Enables 0-character buffer streaming holdback.
    */
   public isIdle(stateId: DFAStateId): boolean {
-    if (stateId === this.startStateId) return true;
     if (stateId === DEAD_STATE_ID) return true;
     const state = this.states[stateId];
-    return state ? state.isDead : true;
+    if (state === undefined) return true;
+    return state.isDead || stateId === this.startStateId;
+  }
+
+  public isIdleState(stateId: DFAStateId): boolean {
+    return this.isIdle(stateId);
   }
 
   public isAccept(stateId: DFAStateId): boolean {
     if (stateId === DEAD_STATE_ID) return false;
     const state = this.states[stateId];
     return state ? state.isAccept : false;
+  }
+
+  public hasOutgoingTransitions(stateId: DFAStateId): boolean {
+    const state = this.states[stateId];
+    if (state === undefined || stateId === DEAD_STATE_ID) return false;
+    for (const nfaId of state.nfaStateSet) {
+      const nfaState = this.nfa.states[nfaId];
+      if (nfaState !== undefined && nfaState.transitions.length > 0) return true;
+    }
+    return false;
+  }
+
+  public activeRuleIds(stateId: DFAStateId): readonly string[] {
+    const state = this.states[stateId];
+    if (state === undefined || stateId === DEAD_STATE_ID) return [];
+    const rules = new Set<string>();
+    for (const nfaId of state.nfaStateSet) {
+      const ruleId = this.nfa.states[nfaId]?.ruleId;
+      if (ruleId !== undefined) rules.add(ruleId);
+    }
+    return [...rules];
   }
 
   /**
@@ -65,8 +94,9 @@ export class LazyDFA {
       return DEAD_STATE_ID;
     }
 
-    const mintermId = MintermBuilder.getMintermId(this.partition, codePoint);
+    const mintermId = this.partition.classify(codePoint);
     const currState = this.states[currentStateId];
+    if (currState === undefined) return DEAD_STATE_ID;
 
     const cached = currState.transitions.get(mintermId);
     if (cached !== undefined) {
@@ -78,7 +108,9 @@ export class LazyDFA {
     for (const nfaId of currState.nfaStateSet) {
       const state = this.nfa.states[nfaId];
       for (const t of state.transitions) {
-        if (t.type === 'range') {
+        if (t.type === 'char') {
+          if (t.codePoint === codePoint) nextNfaStates.push(t.to);
+        } else if (t.type === 'range') {
           if (codePoint >= t.start && codePoint <= t.end) {
             nextNfaStates.push(t.to);
           }
@@ -101,13 +133,19 @@ export class LazyDFA {
     return targetStateId;
   }
 
+  public stepByte(stateId: DFAStateId, codePoint: number): DFAStateId {
+    return this.step(stateId, codePoint);
+  }
+
   private computeEpsilonClosure(states: NFAStateId[]): number[] {
     const set = new Set<NFAStateId>(states);
     const stack = [...states];
 
     while (stack.length > 0) {
-      const stateId = stack.pop()!;
+      const stateId = stack.pop();
+      if (stateId === undefined) continue;
       const state = this.nfa.states[stateId];
+      if (state === undefined) continue;
       for (const t of state.transitions) {
         if (t.type === 'epsilon') {
           if (!set.has(t.to)) {
@@ -128,7 +166,7 @@ export class LazyDFA {
       return existing;
     }
 
-    if (this.states.length >= MAX_DFA_STATES) {
+    if (this.states.length >= Math.max(1, Math.min(MAX_DFA_STATES, this.maxStates))) {
       this.cacheSaturated = true;
       // When state limit reached, return dead state to trigger PikeVM fallback
       return DEAD_STATE_ID;
@@ -140,6 +178,7 @@ export class LazyDFA {
 
     for (const nfaId of sortedNfaSet) {
       const nfaState = this.nfa.states[nfaId];
+      if (nfaState === undefined) continue;
       if (this.nfa.acceptStates.has(nfaId)) {
         isAccept = true;
         if (nfaState.ruleId) {
@@ -168,7 +207,8 @@ export class LazyDFA {
   public test(input: string): boolean {
     let state = this.startStateId;
     for (let i = 0; i < input.length; i++) {
-      const cp = input.codePointAt(i)!;
+      const cp = input.codePointAt(i);
+      if (cp === undefined) break;
       state = this.step(state, cp);
       if (state === DEAD_STATE_ID) return false;
       if (cp > 0xffff) i++;

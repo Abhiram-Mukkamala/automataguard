@@ -1,23 +1,20 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
-import { parseRegex } from '../../packages/core/src/regex/parser.ts';
+import { test, expect } from 'vitest';
+import { parseAst } from './parse-helper.ts';
 import { computeMinterms, MintermBuilder } from '../../packages/core/src/regex/minterms.ts';
 
 test('MintermBuilder - Disjoint elementary partitioning', () => {
-  // Pattern with overlapping sets: [a-z] and [m-z]
-  const ast = parseRegex('[a-z]|[m-z]');
+  const ast = parseAst('[a-z]|[m-z]');
   const partition = computeMinterms(ast);
 
-  assert.ok(partition.count >= 2);
-  assert.ok(partition.partitionPoints.length > 2);
+  expect(partition.classCount).toBeGreaterThanOrEqual(2);
 
   // 'a' (0x61) is in [a-z] but not [m-z]
-  const mintermA = MintermBuilder.getMintermId(partition, 0x61);
+  const mintermA = partition.classify(0x61);
   // 'n' (0x6e) is in both [a-z] and [m-z]
-  const mintermN = MintermBuilder.getMintermId(partition, 0x6e);
+  const mintermN = partition.classify(0x6e);
   // '1' (0x31) is in neither
-  const minterm1 = MintermBuilder.getMintermId(partition, 0x31);
+  const minterm1 = partition.classify(0x31);
 
-  assert.notStrictEqual(mintermA, mintermN);
-  assert.notStrictEqual(mintermA, minterm1);
+  expect(mintermA).not.toBe(mintermN);
+  expect(mintermA).not.toBe(minterm1);
 });

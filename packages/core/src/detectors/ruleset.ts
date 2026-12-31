@@ -6,13 +6,14 @@
 
 import type { RuleDefinition } from '../types.ts';
 import { validateAadhaar, validateGSTIN, validateLuhn, validateIBAN } from './checksums.ts';
+import { compileCombinedAutomaton } from '../regex/compiler.ts';
 
 export const BUILTIN_RULES: RuleDefinition[] = [
   // --- INDIA KYC ---
   {
     id: 'INDIA_AADHAAR',
     name: 'Indian Aadhaar Number',
-    pattern: '[2-9]\\d{3}\\s?\\d{4}\\s?\\d{4}',
+    pattern: '[2-9]\\d{3} ?\\d{4} ?\\d{4}',
     confidence: 'high',
     category: 'india_kyc',
     validator: validateAadhaar,
@@ -20,7 +21,7 @@ export const BUILTIN_RULES: RuleDefinition[] = [
   {
     id: 'INDIA_PAN',
     name: 'Indian Permanent Account Number (PAN)',
-    pattern: '[A-Z]{5}\\d{4}[A-Z]',
+    pattern: '[A-Z]{5}[0-9]{4}[A-Z]',
     confidence: 'high',
     category: 'india_kyc',
     validator: (pan: string) => {
@@ -34,7 +35,7 @@ export const BUILTIN_RULES: RuleDefinition[] = [
   {
     id: 'INDIA_GSTIN',
     name: 'Indian GSTIN',
-    pattern: '\\d{2}[A-Z]{5}\\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]',
+    pattern: '[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]',
     confidence: 'high',
     category: 'india_kyc',
     validator: validateGSTIN,
@@ -49,8 +50,22 @@ export const BUILTIN_RULES: RuleDefinition[] = [
   {
     id: 'INDIA_VOTER_ID',
     name: 'Indian Voter ID (EPIC)',
-    pattern: '[A-Z]{3}\\d{7}',
+    pattern: '[A-Z]{3}[0-9]{7}',
     confidence: 'medium',
+    category: 'india_kyc',
+  },
+  {
+    id: 'INDIA_IFSC',
+    name: 'Indian Financial System Code (IFSC)',
+    pattern: '[A-Z]{4}0[A-Z0-9]{6}',
+    confidence: 'high',
+    category: 'india_kyc',
+  },
+  {
+    id: 'UPI_VPA',
+    name: 'UPI Virtual Payment Address (VPA)',
+    pattern: '[a-zA-Z0-9_+-]+@[a-zA-Z][a-zA-Z0-9]+',
+    confidence: 'high',
     category: 'india_kyc',
   },
 
@@ -76,7 +91,7 @@ export const BUILTIN_RULES: RuleDefinition[] = [
   {
     id: 'OPENAI_API_KEY',
     name: 'OpenAI Secret API Key',
-    pattern: 'sk-[a-zA-Z0-9]{20,}',
+    pattern: '(?:sk-(?:proj-|svcacct-)[a-zA-Z0-9_-]{20,}|sk-[a-zA-Z0-9]{20,})',
     confidence: 'high',
     category: 'secret',
   },
@@ -113,7 +128,7 @@ export const BUILTIN_RULES: RuleDefinition[] = [
   {
     id: 'EMAIL_ADDRESS',
     name: 'Email Address',
-    pattern: '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}',
+    pattern: '[a-zA-Z0-9_%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}',
     confidence: 'high',
     category: 'pii',
   },
@@ -125,3 +140,6 @@ export const BUILTIN_RULES: RuleDefinition[] = [
     category: 'network',
   },
 ];
+
+/** Combined Tier-0 Lazy-DFA used by the streaming redactor (case-sensitive). */
+export const BUILTIN_AUTOMATON = compileCombinedAutomaton(BUILTIN_RULES, { caseInsensitive: false });

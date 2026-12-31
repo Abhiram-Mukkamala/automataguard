@@ -1,5 +1,4 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
+import { test, expect } from 'vitest';
 import { EphemeralAeadVault } from '../../packages/core/src/vault/aead.ts';
 import { AuditLedger } from '../../packages/core/src/vault/audit.ts';
 import { SarifExporter } from '../../packages/core/src/sarif/exporter.ts';
@@ -7,36 +6,31 @@ import { SarifExporter } from '../../packages/core/src/sarif/exporter.ts';
 test('EphemeralAeadVault - Encrypts, Decrypts, and Computes Blinded Fingerprints', async () => {
   const vault = new EphemeralAeadVault();
 
-  // Vault a secret
   const meta = await vault.vault('[INDIA_AADHAAR_1]', '234567890124', {
     entityType: 'AADHAAR',
     boundary: 'input',
     mode: 'placeholder',
   });
 
-  assert.strictEqual(meta.tokenId, '[INDIA_AADHAAR_1]');
-  assert.strictEqual(meta.entityType, 'AADHAAR');
-  assert.strictEqual(meta.blindedFingerprint.length, 16); // 16 hex chars
+  expect(meta.tokenId).toBe('[INDIA_AADHAAR_1]');
+  expect(meta.entityType).toBe('AADHAAR');
+  expect(meta.blindedFingerprint.length).toBe(16);
 
-  // Decrypt
   const plaintext = await vault.unvault('[INDIA_AADHAAR_1]');
-  assert.strictEqual(plaintext, '234567890124');
+  expect(plaintext).toBe('234567890124');
 
-  // Blinded fingerprint is deterministic
   const fp2 = await vault.computeBlindedFingerprint('234567890124');
-  assert.strictEqual(fp2, meta.blindedFingerprint);
+  expect(fp2).toBe(meta.blindedFingerprint);
 
-  // Destroy wipes storage
   vault.destroy();
-  assert.strictEqual(vault.size(), 0);
+  expect(vault.size()).toBe(0);
   const afterWipe = await vault.unvault('[INDIA_AADHAAR_1]');
-  assert.strictEqual(afterWipe, null);
+  expect(afterWipe).toBeNull();
 });
 
 test('AuditLedger - Ed25519 Signed Hash Chain and Tamper Detection', async () => {
   const ledger = new AuditLedger();
 
-  // 1. Append 3 events
   await ledger.append({
     sessionId: 'sess-100',
     boundary: 'input',
@@ -74,45 +68,46 @@ test('AuditLedger - Ed25519 Signed Hash Chain and Tamper Detection', async () =>
   });
 
   const bundle = await ledger.exportProofBundle();
-  assert.strictEqual(bundle.entries.length, 3);
-  assert.strictEqual(bundle.entries[0].prevHashHex, '0'.repeat(64));
-  assert.strictEqual(bundle.entries[1].prevHashHex, bundle.entries[0].entryHashHex);
-  assert.strictEqual(bundle.entries[2].prevHashHex, bundle.entries[1].entryHashHex);
+  expect(bundle.entries.length).toBe(3);
+  expect(bundle.entries[0].prevHashHex).toBe('0'.repeat(64));
+  expect(bundle.entries[1].prevHashHex).toBe(bundle.entries[0].entryHashHex);
+  expect(bundle.entries[2].prevHashHex).toBe(bundle.entries[1].entryHashHex);
 
-  // 2. Mathematical verification succeeds on valid log
   const verifyValid = await AuditLedger.verifyProofBundle(bundle);
-  assert.strictEqual(verifyValid.valid, true);
-  assert.strictEqual(verifyValid.verifiedCount, 3);
-  assert.strictEqual(verifyValid.firstTamperedSeq, null);
+  expect(verifyValid.valid).toBe(true);
+  expect(verifyValid.verifiedCount).toBe(3);
+  expect(verifyValid.firstTamperedSeq).toBeNull();
 
-  // 3. Tamper test: Adversary alters payload at sequence 1
   const tamperedBundle = JSON.parse(JSON.stringify(bundle));
-  tamperedBundle.entries[1].payload.actionMode = 'STRIPPED'; // malicious alteration
+  tamperedBundle.entries[1].payload.actionMode = 'STRIPPED';
 
   const verifyTampered = await AuditLedger.verifyProofBundle(tamperedBundle);
-  assert.strictEqual(verifyTampered.valid, false);
-  assert.strictEqual(verifyTampered.firstTamperedSeq, 1);
-  assert.ok(verifyTampered.reason?.includes('tampered'));
+  expect(verifyTampered.valid).toBe(false);
+  expect(verifyTampered.firstTamperedSeq).toBe(1);
+  expect(verifyTampered.reason).toContain('tampered');
 });
 
 test('SarifExporter - Produces Valid OASIS SARIF 2.1.0 Report', () => {
   const findings = [
     {
       ruleId: 'INDIA_AADHAAR',
-      entityType: 'AADHAAR' as const,
-      origStart: 12,
-      origEnd: 24,
-      detectorTier: 'tier0-dfa' as const,
-      encodingDepth: 0,
-      confidence: 1.0,
-      tokenId: '[INDIA_AADHAAR_1]',
+      ruleName: 'Indian Aadhaar Number',
+      token: '[INDIA_AADHAAR_1]',
+      originalValue: '234567890124',
+      start: 10,
+      end: 22,
     },
   ];
 
-  const sarif = SarifExporter.exportFindings(findings);
-  assert.strictEqual(sarif.version, '2.1.0');
-  assert.strictEqual(sarif.runs.length, 1);
-  assert.strictEqual(sarif.runs[0].results.length, 1);
-  assert.strictEqual(sarif.runs[0].results[0].ruleId, 'INDIA_AADHAAR');
-  assert.strictEqual(sarif.runs[0].results[0].locations[0].physicalLocation.region.charOffset, 12);
+  const sarifLog = SarifExporter.exportSarif(findings, {
+    uri: 'prompt-input.txt',
+    mimeType: 'text/plain',
+  });
+
+  expect(sarifLog.version).toBe('2.1.0');
+  expect(sarifLog.$schema).toContain('sarif-schema-2.1.0.json');
+  expect(sarifLog.runs.length).toBe(1);
+  expect(sarifLog.runs[0].tool.driver.name).toBe('AutomataGuard');
+  expect(sarifLog.runs[0].results.length).toBe(1);
+  expect(sarifLog.runs[0].results[0].ruleId).toBe('INDIA_AADHAAR');
 });

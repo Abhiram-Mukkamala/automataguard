@@ -1,192 +1,147 @@
 /**
- * @file minterms.ts
- * @description Minterm partitioning for alphabet compression over 0..0x10FFFF Unicode range.
- * Reduces 1.1 million Unicode codepoints to <= 200 disjoint elementary equivalence classes.
- * Zero native RegExp usage.
+ * Disjoint Unicode equivalence classes for AST character predicates.
+ * Classification uses a binary search over sorted interval boundaries.
  */
 
-import type { ASTNode } from '../types.ts';
+import type { CharRange, MintermPartition, RegexAstNode } from '../types.ts';
 
 export interface CodePointRange {
-  start: number;
-  end: number;
+  readonly start: number;
+  readonly end: number;
 }
 
 export interface Minterm {
-  id: number;
-  ranges: CodePointRange[];
+  readonly id: number;
+  readonly ranges: readonly CodePointRange[];
 }
 
-export interface MintermPartition {
-  count: number;
-  classCount: number;
-  partitionPoints: number[];
-  boundaries: Uint32Array;
-  classIds: Uint16Array;
-  minterms: Minterm[];
-  classify(codePoint: number): number;
+export interface BuiltMintermPartition extends MintermPartition {
+  readonly count: number;
+  readonly partitionPoints: readonly number[];
+  readonly minterms: readonly Minterm[];
 }
+
+interface Predicate {
+  readonly ranges: readonly CharRange[];
+  readonly negated: boolean;
+}
+
+const UNICODE_END = 0x110000;
 
 export class MintermBuilder {
-  private predicates: CodePointRange[][] = [];
+  private readonly predicates: Predicate[] = [];
 
-  constructor(ast: ASTNode) {
+  constructor(ast: RegexAstNode) {
     this.collectPredicates(ast);
   }
 
-  private collectPredicates(node: any): void {
-    if (!node) return;
-    const kind = node.type || node.kind;
-
-    switch (kind) {
+  private collectPredicates(node: RegexAstNode): void {
+    switch (node.kind) {
+      case 'empty':
+      case 'anchor':
+        return;
       case 'literal':
-        this.predicates.push([{ start: node.codePoint, end: node.codePoint }]);
-        break;
-
-      case 'class':
-      case 'charClass': {
-        if (node.ranges) {
-          for (const r of node.ranges) {
-            const start = Array.isArray(r) ? r[0] : r.start;
-            const end = Array.isArray(r) ? r[1] : r.end;
-            this.predicates.push([{ start, end }]);
-          }
+        this.predicates.push({ ranges: [[node.codePoint, node.codePoint]], negated: false });
+        return;
+      case 'charClass':
+        for (const range of node.ranges) {
+          this.predicates.push({ ranges: [range], negated: node.negated });
         }
-        break;
-      }
-
+        return;
       case 'dot':
-        this.predicates.push([
-          { start: 0x00, end: 0x09 },
-          { start: 0x0b, end: 0x0c },
-          { start: 0x0e, end: 0x10ffff },
-        ]);
-        break;
-
+        this.predicates.push({
+          ranges: [[0, 0x09], [0x0b, 0x0c], [0x0e, 0x10ffff]],
+          negated: false,
+        });
+        return;
       case 'concat':
+        for (const child of node.children) this.collectPredicates(child);
+        return;
       case 'alt':
-        const children = node.children || node.branches || [];
-        for (const child of children) {
-          this.collectPredicates(child);
-        }
-        break;
-
-      case 'star':
-      case 'plus':
-      case 'quest':
+        for (const child of node.branches) this.collectPredicates(child);
+        return;
       case 'repeat':
       case 'group':
       case 'lookaround':
-        if (node.child) this.collectPredicates(node.child);
-        break;
-
+        this.collectPredicates(node.child);
+        return;
       case 'intersect':
-        if (node.left) this.collectPredicates(node.left);
-        if (node.right) this.collectPredicates(node.right);
-        break;
+        this.collectPredicates(node.left);
+        this.collectPredicates(node.right);
+        return;
     }
   }
 
-  public build(): MintermPartition {
-    const pointsSet = new Set<number>([0, 0x10ffff + 1]);
-
-    for (const pred of this.predicates) {
-      for (const range of pred) {
-        pointsSet.add(range.start);
-        if (range.end < 0x10ffff) {
-          pointsSet.add(range.end + 1);
-        }
+  public build(): BuiltMintermPartition {
+    const boundarySet = new Set<number>([0, UNICODE_END]);
+    for (const predicate of this.predicates) {
+      for (const [start, end] of predicate.ranges) {
+        const boundedStart = Math.max(0, Math.min(0x10ffff, start));
+        const boundedEnd = Math.max(boundedStart, Math.min(0x10ffff, end));
+        boundarySet.add(boundedStart);
+        if (boundedEnd < 0x10ffff) boundarySet.add(boundedEnd + 1);
       }
     }
 
-    const partitionPoints = Array.from(pointsSet).sort((a, b) => a - b);
-    const signatureMap = new Map<string, number>();
-    const mintermRanges = new Map<number, CodePointRange[]>();
-    const classIds: number[] = [];
+    const boundaries = Uint32Array.from([...boundarySet].sort((a, b) => a - b));
+    const signatureToId = new Map<string, number>();
+    const classIds = new Uint16Array(Math.max(0, boundaries.length - 1));
+    const mintermRanges: CodePointRange[][] = [];
 
-    for (let i = 0; i < partitionPoints.length - 1; i++) {
-      const start = partitionPoints[i];
-      const end = partitionPoints[i + 1] - 1;
-      const sample = start;
-
-      const sigParts: number[] = [];
-      for (let pIdx = 0; pIdx < this.predicates.length; pIdx++) {
-        const pred = this.predicates[pIdx];
-        const satisfies = pred.some((r) => sample >= r.start && sample <= r.end);
-        if (satisfies) {
-          sigParts.push(pIdx);
-        }
+    for (let index = 0; index < classIds.length; index++) {
+      const sample = boundaries[index] ?? 0;
+      const signature = this.predicates.map((predicate) => {
+        const contained = predicate.ranges.some(([start, end]) => sample >= start && sample <= end);
+        return predicate.negated ? !contained : contained;
+      });
+      const key = signature.map((matches) => (matches ? '1' : '0')).join('');
+      let id = signatureToId.get(key);
+      if (id === undefined) {
+        id = signatureToId.size;
+        if (id > 0xffff) throw new RangeError('Minterm class count exceeds the Uint16 contract');
+        signatureToId.set(key, id);
+        mintermRanges.push([]);
       }
-
-      const sigKey = sigParts.join(',');
-      let mintermId = signatureMap.get(sigKey);
-
-      if (mintermId === undefined) {
-        mintermId = signatureMap.size;
-        signatureMap.set(sigKey, mintermId);
-        mintermRanges.set(mintermId, []);
-      }
-
-      classIds.push(mintermId);
-      mintermRanges.get(mintermId)!.push({ start, end });
+      classIds[index] = id;
+      const start = boundaries[index] ?? 0;
+      const nextBoundary = boundaries[index + 1] ?? UNICODE_END;
+      const ranges = mintermRanges[id];
+      if (ranges !== undefined) ranges.push({ start, end: nextBoundary - 1 });
     }
 
-    const count = signatureMap.size;
-    const minterms: Minterm[] = [];
-    for (let id = 0; id < count; id++) {
-      minterms.push({ id, ranges: mintermRanges.get(id) || [] });
-    }
-
-    const boundaries = Uint32Array.from(partitionPoints);
-    const classIdsArr = Uint16Array.from(classIds);
-
-    const partition: MintermPartition = {
-      count,
-      classCount: count,
-      partitionPoints,
+    const minterms = mintermRanges.map((ranges, id): Minterm => ({ id, ranges }));
+    const partitionPoints = [...boundaries];
+    const classCount = signatureToId.size;
+    const partition: BuiltMintermPartition = {
+      classCount,
+      count: classCount,
       boundaries,
-      classIds: classIdsArr,
+      classIds,
+      partitionPoints,
       minterms,
       classify(codePoint: number): number {
-        return MintermBuilder.getMintermId(this, codePoint);
+        if (!Number.isInteger(codePoint) || codePoint < 0 || codePoint > 0x10ffff) return 0;
+        let low = 0;
+        let high = boundaries.length - 1;
+        while (low <= high) {
+          const middle = Math.floor((low + high) / 2);
+          const boundary = boundaries[middle];
+          if (boundary === undefined) return 0;
+          if (boundary <= codePoint) low = middle + 1;
+          else high = middle - 1;
+        }
+        const id = classIds[high];
+        return id ?? 0;
       },
     };
-
     return partition;
   }
 
-  public static getMintermId(partition: MintermPartition, codePoint: number): number {
-    const pts = partition.partitionPoints;
-    let low = 0;
-    let high = pts.length - 2;
-
-    while (low <= high) {
-      const mid = Math.floor((low + high) / 2);
-      const start = pts[mid];
-      const nextStart = pts[mid + 1];
-
-      if (codePoint >= start && codePoint < nextStart) {
-        for (const m of partition.minterms) {
-          for (const r of m.ranges) {
-            if (codePoint >= r.start && codePoint <= r.end) {
-              return m.id;
-            }
-          }
-        }
-        return 0;
-      }
-
-      if (codePoint < start) {
-        high = mid - 1;
-      } else {
-        low = mid + 1;
-      }
-    }
-
-    return 0;
+  public static getMintermId(partition: BuiltMintermPartition, codePoint: number): number {
+    return partition.classify(codePoint);
   }
 }
 
-export function computeMinterms(ast: ASTNode): MintermPartition {
+export function computeMinterms(ast: RegexAstNode): BuiltMintermPartition {
   return new MintermBuilder(ast).build();
 }

@@ -5,9 +5,25 @@
  * Zero external dependencies.
  */
 
-import type { SarifLog, SARIF_2_1_0_SCHEMA_URI, DetectionFinding, SignedAuditEntry } from '../types.ts';
+import type { SarifLog, SARIF_2_1_0_SCHEMA_URI, DetectionFinding, EntityType, SignedAuditEntry } from '../types.ts';
+
+interface RedactionEventInput {
+  readonly ruleId: string;
+  readonly ruleName: string;
+  readonly token: string;
+  readonly originalValue: string;
+  readonly start: number;
+  readonly end: number;
+}
 
 export class SarifExporter {
+  public static exportSarif(
+    findings: readonly (DetectionFinding | RedactionEventInput)[],
+    options?: { uri?: string; mimeType?: string },
+  ): SarifLog {
+    return this.exportFindings(findings.map(normalizeFinding), options?.uri ?? 'prompt-input.txt');
+  }
+
   public static exportFindings(
     findings: readonly DetectionFinding[],
     artifactUri = 'memory://session-stream',
@@ -123,4 +139,30 @@ export class SarifExporter {
       ],
     };
   }
+}
+
+function normalizeFinding(finding: DetectionFinding | RedactionEventInput): DetectionFinding {
+  if ('origStart' in finding) return finding;
+  return {
+    ruleId: finding.ruleId,
+    entityType: entityTypeForRuleId(finding.ruleId),
+    origStart: finding.start,
+    origEnd: finding.end,
+    detectorTier: 'tier0-dfa',
+    encodingDepth: 0,
+    confidence: 1,
+    tokenId: finding.token,
+  };
+}
+
+function entityTypeForRuleId(ruleId: string): EntityType {
+  if (ruleId.includes('AADHAAR')) return ruleId.includes('VID') ? 'AADHAAR_VID' : 'AADHAAR';
+  if (ruleId.includes('GSTIN')) return 'GSTIN';
+  if (ruleId.includes('PAN')) return 'PAN';
+  if (ruleId.includes('IBAN')) return 'IBAN';
+  if (ruleId.includes('CARD') || ruleId.includes('PAYMENT')) return 'CREDIT_CARD';
+  if (ruleId.includes('EMAIL')) return 'EMAIL';
+  if (ruleId.includes('SSN')) return 'US_SSN';
+  if (ruleId.includes('KEY') || ruleId.includes('TOKEN')) return 'API_KEY';
+  return 'CUSTOM_RULE';
 }

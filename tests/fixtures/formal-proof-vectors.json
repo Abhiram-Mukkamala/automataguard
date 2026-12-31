@@ -1,0 +1,139 @@
+[
+  {
+    "id": "redos-eda-nested-quantifier",
+    "kind": "redos",
+    "pattern": "(a+)+$",
+    "expect": {
+      "ambiguity": "EDA",
+      "vulnerable": true,
+      "vulnCategory": "NQ",
+      "requiresWitness": true
+    }
+  },
+  {
+    "id": "redos-eda-disjunction-under-repeat",
+    "kind": "redos",
+    "pattern": "(a|a)*$",
+    "expect": {
+      "ambiguity": "EDA",
+      "vulnerable": true,
+      "vulnCategory": "QOD",
+      "requiresWitness": true
+    }
+  },
+  {
+    "id": "redos-eda-charclass-under-repeat",
+    "kind": "redos",
+    "pattern": "([a-z]+)+$",
+    "expect": {
+      "ambiguity": "EDA",
+      "vulnerable": true,
+      "vulnCategory": "NQ",
+      "requiresWitness": true
+    }
+  },
+  {
+    "id": "redos-pda-adjacent-repeats",
+    "kind": "redos",
+    "pattern": "a*a*$",
+    "expect": {
+      "ambiguity": "PDA",
+      "vulnerable": true,
+      "vulnCategory": "QOA",
+      "requiresWitness": true
+    }
+  },
+  {
+    "id": "redos-pda-word-class-repeats",
+    "kind": "redos",
+    "pattern": "\\w+\\w+$",
+    "expect": {
+      "ambiguity": "PDA",
+      "vulnerable": true,
+      "vulnCategory": "QOA",
+      "requiresWitness": true
+    }
+  },
+  {
+    "id": "redos-safe-anchored-alphanumeric-class",
+    "kind": "redos",
+    "pattern": "^[a-z0-9]+$",
+    "expect": {
+      "ambiguity": "NONE",
+      "vulnerable": false,
+      "vulnCategory": "NONE",
+      "requiresWitness": false
+    }
+  },
+  {
+    "id": "redos-safe-api-key-prefix",
+    "kind": "redos",
+    "pattern": "sk-[A-Za-z0-9]{20}",
+    "expect": {
+      "ambiguity": "NONE",
+      "vulnerable": false,
+      "vulnCategory": "NONE",
+      "requiresWitness": false
+    }
+  },
+  {
+    "id": "repair-eda-nested-quantifier-exact",
+    "kind": "repair",
+    "pattern": "(a+)+$",
+    "expect": {
+      "equivalent": true,
+      "relation": "EXACT_EQUIVALENT",
+      "repairedAmbiguity": "NONE",
+      "appliedRule": "NQ",
+      "repairedPattern": "a+$"
+    }
+  },
+  {
+    "id": "repair-eda-disjunction-under-repeat-exact",
+    "kind": "repair",
+    "pattern": "(a|a)*$",
+    "expect": {
+      "equivalent": true,
+      "relation": "EXACT_EQUIVALENT",
+      "repairedAmbiguity": "NONE",
+      "appliedRule": "QOD",
+      "repairedPattern": "a*$"
+    }
+  },
+  {
+    "id": "repair-pda-adjacent-repeats-exact",
+    "kind": "repair",
+    "pattern": "a*a*$",
+    "expect": {
+      "equivalent": true,
+      "relation": "EXACT_EQUIVALENT",
+      "repairedAmbiguity": "NONE",
+      "appliedRule": "QOA",
+      "repairedPattern": "a*$"
+    }
+  },
+  {
+    "id": "hopcroft-negative-control-incomparable",
+    "kind": "equivalence",
+    "original": "a+$",
+    "repaired": "b+$",
+    "expect": {
+      "equivalent": false,
+      "relation": "INCOMPARABLE",
+      "onlyInOriginalWitness": "a",
+      "onlyInRepairedWitness": "b"
+    }
+  },
+  {
+    "id": "hopcroft-negative-control-strict-superset",
+    "kind": "equivalence",
+    "original": "a+$",
+    "repaired": "a{2,}$",
+    "expect": {
+      "equivalent": false,
+      "relation": "STRICT_SUPERSET",
+      "onlyInOriginalWitness": "a",
+      "onlyInRepairedWitness": null
+    }
+  }
+]

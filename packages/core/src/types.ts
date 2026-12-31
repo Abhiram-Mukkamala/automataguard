@@ -63,6 +63,42 @@ export interface CompileOptions {
   readonly caseInsensitive?: boolean;
 }
 
+export type NFAStateId = number;
+export type DFAStateId = number;
+
+export type NFATransition =
+  | { readonly type: 'epsilon'; readonly to: NFAStateId }
+  | { readonly type: 'char'; readonly to: NFAStateId; readonly codePoint: number }
+  | { readonly type: 'range'; readonly to: NFAStateId; readonly start: number; readonly end: number }
+  | { readonly type: 'minterm'; readonly to: NFAStateId; readonly mintermId: number }
+  | {
+      readonly type: 'anchor';
+      readonly to: NFAStateId;
+      readonly kind: 'start' | 'end' | 'word_boundary' | 'non_word_boundary';
+    };
+
+export interface NFAState {
+  readonly id: NFAStateId;
+  readonly transitions: NFATransition[];
+  isAccept: boolean;
+  ruleId?: string;
+}
+
+export interface NFA {
+  readonly startState: NFAStateId;
+  readonly states: NFAState[];
+  readonly acceptStates: ReadonlySet<NFAStateId>;
+}
+
+export interface DFAState {
+  readonly id: DFAStateId;
+  readonly nfaStateSet: readonly NFAStateId[];
+  readonly transitions: Map<number, DFAStateId>;
+  readonly isAccept: boolean;
+  readonly ruleIds: readonly string[];
+  readonly isDead: boolean;
+}
+
 export interface MatchSpan {
   readonly start: number; // UTF-16 code unit offset (or code point offset when noted)
   readonly end: number;
@@ -422,7 +458,7 @@ export interface RuleDefinition {
   readonly pattern: string;
   readonly confidence: 'high' | 'medium' | 'low';
   readonly category: string;
-  readonly validator?: (val: string) => boolean;
+  readonly validator?: (val: string) => boolean | ChecksumValidationResult;
 }
 
 export type Rule = RuleDefinition;

@@ -7,3 +7,6 @@
 node_modules/
 dist/
 .wrangler/
+.agents/
+.a11y-history/
+src/ui/.cloudflare/

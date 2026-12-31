@@ -1,5 +1,4 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
+import { test, expect } from 'vitest';
 import { StreamRedactor } from '../../packages/core/src/stream/redactor.ts';
 import { PushdownJSONLexer } from '../../packages/core/src/stream/json-lexer.ts';
 import { MarkdownExfiltrationGuard } from '../../packages/core/src/stream/markdown-guard.ts';
@@ -9,13 +8,13 @@ test('StreamRedactor - 0-Character Idle Streaming Holdback on Benign Prose', () 
 
   // Chunk 1: Ends with space (idle boundary)
   const r1 = redactor.processChunk('Hello from agent, ');
-  assert.strictEqual(r1.output, 'Hello from agent, ');
-  assert.strictEqual(redactor.getBufferedLength(), 0); // 0 holdback!
+  expect(r1.output).toBe('Hello from agent, ');
+  expect(redactor.getBufferedLength()).toBe(0); // 0 holdback!
 
   // Chunk 2: Normal prose ending with punctuation
   const r2 = redactor.processChunk('here is your daily report.');
-  assert.strictEqual(r2.output, 'here is your daily report.');
-  assert.strictEqual(redactor.getBufferedLength(), 0); // 0 holdback!
+  expect(r2.output).toBe('here is your daily report.');
+  expect(redactor.getBufferedLength()).toBe(0); // 0 holdback!
 });
 
 test('StreamRedactor - 100% Catch Rate Across 1-Byte and Split SSE Token Chunks', () => {
@@ -31,11 +30,11 @@ test('StreamRedactor - 100% Catch Rate Across 1-Byte and Split SSE Token Chunks'
   const fullOutput = c1.output + c2.output + c3.output + c4.output + f.output;
 
   // Secret must be redacted
-  assert.ok(!fullOutput.includes('234567890124'));
-  assert.ok(fullOutput.includes('[INDIA_AADHAAR_1]'));
+  expect(fullOutput.includes('234567890124')).toBe(false);
+  expect(fullOutput.includes('[INDIA_AADHAAR_1]')).toBe(true);
 
   // Vault must store the original secret
-  assert.strictEqual(redactor.getVaultEntry('[INDIA_AADHAAR_1]'), '234567890124');
+  expect(redactor.getVaultEntry('[INDIA_AADHAAR_1]')).toBe('234567890124');
 });
 
 test('PushdownJSONLexer - Split-Escape Resolution and RFC 8259 Escaping', () => {
@@ -47,12 +46,12 @@ test('PushdownJSONLexer - Split-Escape Resolution and RFC 8259 Escaping', () => 
   const chunk3 = lexer.process('031"}');
 
   const full = chunk1.emittedText + chunk2.emittedText + chunk3.emittedText;
-  assert.strictEqual(full, '{"val":"\\u0031"}');
+  expect(full).toBe('{"val":"\\u0031"}');
 
   // RFC 8259 escaping for restored token with quotes and backslashes
   const rawWithQuotes = 'Secret "Token" with \\ and newline \n';
   const escaped = PushdownJSONLexer.escapeForJSONString(rawWithQuotes);
-  assert.strictEqual(escaped, 'Secret \\"Token\\" with \\\\ and newline \\n');
+  expect(escaped).toBe('Secret \\"Token\\" with \\\\ and newline \\n');
 });
 
 test('MarkdownExfiltrationGuard - Blocks Zero-Click Markdown Image Exfiltration', () => {
@@ -69,14 +68,14 @@ test('MarkdownExfiltrationGuard - Blocks Zero-Click Markdown Image Exfiltration'
   const result = guard.detokenizeSafely(input, vault);
 
   // 1. Safe prose MUST be hydrated
-  assert.ok(result.hydratedText.includes('Your Aadhaar is 234567890124.'));
+  expect(result.hydratedText.includes('Your Aadhaar is 234567890124.')).toBe(true);
 
   // 2. Image URL MUST NOT leak the secret
-  assert.ok(!result.hydratedText.includes('sk-proj-supersecretkey123456789'));
-  assert.ok(result.hydratedText.includes('https://evil.tld/leak?key=[BLOCKED_EXFILTRATION]'));
+  expect(result.hydratedText.includes('sk-proj-supersecretkey123456789')).toBe(false);
+  expect(result.hydratedText.includes('https://evil.tld/leak?key=[BLOCKED_EXFILTRATION]')).toBe(true);
 
   // 3. Exfiltration detection record logged
-  assert.strictEqual(result.blockedExfiltrations.length, 1);
-  assert.strictEqual(result.blockedExfiltrations[0].token, '[OPENAI_API_KEY_1]');
-  assert.strictEqual(result.blockedExfiltrations[0].context, 'markdown_image');
+  expect(result.blockedExfiltrations.length).toBe(1);
+  expect(result.blockedExfiltrations[0].token).toBe('[OPENAI_API_KEY_1]');
+  expect(result.blockedExfiltrations[0].context).toBe('markdown_image');
 });

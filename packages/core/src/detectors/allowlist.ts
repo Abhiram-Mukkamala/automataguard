@@ -1,87 +1,148 @@
-/**
- * @file allowlist.ts
- * @description Deterministic allowlist to suppress false positives:
- * - UUID v1-v5 (e.g. 550e8400-e29b-41d4-a716-446655440000)
- * - Git Commit SHAs (40-char SHA-1, 64-char SHA-256)
- * - Subresource Integrity (SRI) hashes (sha256-..., sha384-..., sha512-...)
- * - Semver Version tags (v1.2.3, 2.0.0-rc.1)
- * Zero native RegExp usage.
- */
+import type { BpeScoreResult } from '../types.ts';
 
-export class Allowlist {
-  /**
-   * Returns true if the token is an allowlisted benign pattern that should NOT be redacted as a secret.
-   */
-  public static isAllowlisted(token: string): boolean {
-    const trimmed = token.trim();
+export type AllowlistReason = NonNullable<BpeScoreResult['allowlistReason']>;
 
-    if (this.isUUID(trimmed)) return true;
-    if (this.isGitCommitSHA(trimmed)) return true;
-    if (this.isSRIHash(trimmed)) return true;
-    if (this.isSemver(trimmed)) return true;
+const EXAMPLE_KEYS: ReadonlySet<string> = new Set([
+  'AKIAIOSFODNN7EXAMPLE',
+  'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+]);
 
-    return false;
-  }
+export function checkAllowlist(token: string): AllowlistReason | undefined {
+  const value = token.trim();
+  if (isUuid(value)) return 'UUID';
+  if (isHexDigest(value, 40)) return 'GIT_SHA1';
+  if (isHexDigest(value, 64)) return 'SHA256_OR_SRI';
+  if (isSri(value)) return 'SHA256_OR_SRI';
+  if (isSemver(value)) return 'SEMVER';
+  if (EXAMPLE_KEYS.has(value)) return 'EXAMPLE_KEY';
+  return undefined;
+}
 
-  /**
-   * 8-4-4-4-12 hex format (36 chars)
-   */
-  public static isUUID(text: string): boolean {
-    if (text.length !== 36) return false;
-    for (let i = 0; i < 36; i++) {
-      if (i === 8 || i === 13 || i === 18 || i === 23) {
-        if (text[i] !== '-') return false;
-      } else {
-        const c = text.charCodeAt(i);
-        const isHex =
-          (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <= 0x46);
-        if (!isHex) return false;
-      }
-    }
-    return true;
-  }
+export function isAllowlisted(token: string): boolean {
+  return checkAllowlist(token) !== undefined;
+}
 
-  /**
-   * 40 hex chars (SHA-1) or 64 hex chars (SHA-256)
-   */
-  public static isGitCommitSHA(text: string): boolean {
-    if (text.length !== 40 && text.length !== 64) return false;
-    for (let i = 0; i < text.length; i++) {
-      const c = text.charCodeAt(i);
-      const isHex =
-        (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <= 0x46);
-      if (!isHex) return false;
-    }
-    return true;
-  }
-
-  /**
-   * SRI hashes starting with sha256-, sha384-, sha512-
-   */
-  public static isSRIHash(text: string): boolean {
-    if (!text.startsWith('sha256-') && !text.startsWith('sha384-') && !text.startsWith('sha512-')) {
+function isUuid(value: string): boolean {
+  if (value.length !== 36) return false;
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index];
+    if (index === 8 || index === 13 || index === 18 || index === 23) {
+      if (char !== '-') return false;
+    } else if (char === undefined || hexValue(char) < 0) {
       return false;
     }
-    const b64Part = text.slice(text.indexOf('-') + 1);
-    return b64Part.length >= 40 && b64Part.length <= 90;
+  }
+  return true;
+}
+
+function isHexDigest(value: string, length: number): boolean {
+  if (value.length !== length) return false;
+  for (const char of value) if (hexValue(char) < 0) return false;
+  return true;
+}
+
+function isSri(value: string): boolean {
+  const separator = value.indexOf('-');
+  if (separator < 0) return false;
+  const algorithm = value.slice(0, separator);
+  const digest = value.slice(separator + 1);
+  const expectedLength = algorithm === 'sha256' ? 44 : algorithm === 'sha384' ? 64 : algorithm === 'sha512' ? 88 : 0;
+  const expectedPadding = algorithm === 'sha256' ? 1 : algorithm === 'sha384' ? 0 : algorithm === 'sha512' ? 2 : -1;
+  if (expectedLength === 0 || digest.length !== expectedLength) return false;
+  let paddingStarted = false;
+  let paddingCount = 0;
+  for (const char of digest) {
+    if (char === '=') {
+      paddingStarted = true;
+      paddingCount++;
+    } else {
+      if (paddingStarted || !isBase64Character(char)) return false;
+    }
+  }
+  return paddingCount === expectedPadding;
+}
+
+function isBase64Character(char: string): boolean {
+  const code = char.charCodeAt(0);
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    char === '+' ||
+    char === '/'
+  );
+}
+
+function isSemver(value: string): boolean {
+  let text = value;
+  if (text.startsWith('v') || text.startsWith('V')) text = text.slice(1);
+  const plus = text.indexOf('+');
+  const build = plus < 0 ? undefined : text.slice(plus + 1);
+  if (plus >= 0) text = text.slice(0, plus);
+  const dash = text.indexOf('-');
+  const prerelease = dash < 0 ? undefined : text.slice(dash + 1);
+  const core = dash < 0 ? text : text.slice(0, dash);
+  const coreParts = core.split('.');
+  if (coreParts.length !== 3 || !coreParts.every(isCanonicalNumericIdentifier)) return false;
+  if (prerelease !== undefined && !isIdentifierList(prerelease, true)) return false;
+  if (build !== undefined && !isIdentifierList(build, false)) return false;
+  return true;
+}
+
+function isIdentifierList(value: string, disallowNumericLeadingZero: boolean): boolean {
+  if (value.length === 0) return false;
+  const identifiers = value.split('.');
+  if (identifiers.some((identifier) => identifier.length === 0)) return false;
+  for (const identifier of identifiers) {
+    let numeric = true;
+    for (const char of identifier) {
+      const code = char.charCodeAt(0);
+      const isDigit = code >= 0x30 && code <= 0x39;
+      const isUpper = code >= 0x41 && code <= 0x5a;
+      const isLower = code >= 0x61 && code <= 0x7a;
+      if (!isDigit && !isUpper && !isLower && char !== '-') return false;
+      if (!isDigit) numeric = false;
+    }
+    if (disallowNumericLeadingZero && numeric && identifier.length > 1 && identifier.startsWith('0')) return false;
+  }
+  return true;
+}
+
+function isCanonicalNumericIdentifier(value: string): boolean {
+  if (value.length === 0 || (value.length > 1 && value.startsWith('0'))) return false;
+  for (const char of value) {
+    const code = char.charCodeAt(0);
+    if (code < 0x30 || code > 0x39) return false;
+  }
+  return true;
+}
+
+function hexValue(char: string): number {
+  const code = char.charCodeAt(0);
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  if (code >= 0x41 && code <= 0x46) return code - 0x41 + 10;
+  if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10;
+  return -1;
+}
+
+export class Allowlist {
+  public static isAllowlisted(token: string): boolean {
+    return isAllowlisted(token);
   }
 
-  /**
-   * Simple semver e.g. v1.2.3 or 2.1.0-beta.1
-   */
-  public static isSemver(text: string): boolean {
-    let s = text.startsWith('v') || text.startsWith('V') ? text.slice(1) : text;
-    const parts = s.split('.');
-    if (parts.length < 2 || parts.length > 4) return false;
+  public static isUUID(text: string): boolean {
+    return isUuid(text);
+  }
 
-    // First two parts must be purely numeric
-    for (let i = 0; i < 2; i++) {
-      if (parts[i].length === 0) return false;
-      for (let j = 0; j < parts[i].length; j++) {
-        const c = parts[i].charCodeAt(j);
-        if (c < 0x30 || c > 0x39) return false;
-      }
-    }
-    return true;
+  public static isGitCommitSHA(text: string): boolean {
+    return isHexDigest(text, 40) || isHexDigest(text, 64);
+  }
+
+  public static isSRIHash(text: string): boolean {
+    return isSri(text);
+  }
+
+  public static isSemver(text: string): boolean {
+    return isSemver(text);
   }
 }

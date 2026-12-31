@@ -9,10 +9,27 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "verify:no-regexp": "node -e \"const fs=require('fs'),path=require('path');const walk=d=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(d,e.name)):[path.join(d,e.name)]);const hits=walk('packages/core/src').filter(f=>f.endsWith('.ts')&&!f.endsWith('types.ts')).filter(f=>/\\bnew\\s+RegExp\\b|(?<![/*:])\\/(?![/*])[^\\n/]+\\/[gimsuyd]*/.test(fs.readFileSync(f,'utf8')));if(hits.length){console.error('Native RegExp found:',hits);process.exit(1);}console.log('PASS: zero native RegExp in packages/core/src');\""
+    "verify:no-regexp": "node scripts/verify-no-regexp.mjs",
+    "bench": "node --experimental-transform-types scripts/bench.ts",
+    "dev": "vite",
+    "build": "vite build",
+    "deploy": "vite build && wrangler deploy"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "tailwindcss": "^4.3.5",
     "typescript": "^7.1.2",
-    "vitest": "^4.1.12"
+    "vite": "^8.4.6",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.177.0"
+  },
+  "dependencies": {
+    "lucide-react": "^1.97.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   }
 }

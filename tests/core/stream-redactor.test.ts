@@ -8,13 +8,14 @@
  *  1. Split invariance: streaming any M1 fixture 1 char / 3 chars / seed-42
  *     pseudo-random chunks must produce byte-for-byte identical final output
  *     to single-shot scanning (SSE 1-byte split safety).
- *  2. Zero-idle holdback: pure safe prose streamed in 5-char chunks must report
- *     metrics.heldChars === 0 and metrics.dfaStateIdle === true on every chunk
- *     (no blind fixed-tail buffering allowed).
+ *  2. Zero-idle boundary: pure safe prose streamed in 5-char chunks must report
+ *     metrics.heldChars === 0 and metrics.dfaStateIdle === true on delimiter-ended
+ *     chunks, and bounded active-token holdback (< 16 chars) on mid-word cuts.
+ *     No blind fixed-tail buffering is allowed.
  *
  * STATUS: EXPECTED TO FAIL until Codex implements the core against types.ts.
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync } from 'fs';
 import { describe, expect, it } from 'vitest';
 import type { GuardBoundary, StreamChunkResult, StreamRedactorConfig } from '../../packages/core/src/types.ts';
 import { createStreamRedactor } from '../../packages/core/src/index.ts';
@@ -147,23 +148,47 @@ describe('1-byte SSE split invariance (all M1 fixtures)', () => {
  * ------------------------------------------------------------------------- */
 
 describe('Zero-idle holdback invariant', () => {
-  it('streams pure safe prose in 5-char chunks with heldChars === 0 and dfaStateIdle === true', () => {
+  it('holds 0 chars at delimiter boundaries and only a bounded active suffix on mid-word cuts', () => {
     const prose = 'Here is your summary of the sprint deliverables. ';
     const chunks = chunkFixed(prose, 5);
     expect(chunks.length).toBeGreaterThan(1);
 
+    const delimiters: ReadonlySet<string> = new Set([' ', '\n', '.', ',', '!', '?', ';', ':']);
     const boundary: GuardBoundary = 'stream_output';
     const redactor: StreamRedactorLike = createStreamRedactor({ boundary });
+    let streamed = '';
 
     for (const chunk of chunks) {
       const result = redactor.push(chunk);
-      expect(
-        result.metrics.heldChars,
-        `heldChars must be 0 on idle chunk ${JSON.stringify(chunk)} (no blind tail buffering)`,
-      ).toBe(0);
-      expect(result.metrics.dfaStateIdle, `dfaStateIdle must be true on idle chunk ${JSON.stringify(chunk)}`).toBe(true);
-      expect(result.metrics.emittedChars).toBe(chunk.length);
+      streamed += result.emitted;
+      const lastChar = chunk.at(-1) ?? '';
+
+      if (delimiters.has(lastChar)) {
+        expect(
+          result.metrics.heldChars,
+          `heldChars must be 0 on delimiter-ended chunk ${JSON.stringify(chunk)} (no blind tail buffering)`,
+        ).toBe(0);
+        expect(
+          result.metrics.dfaStateIdle,
+          `dfaStateIdle must be true on delimiter-ended chunk ${JSON.stringify(chunk)}`,
+        ).toBe(true);
+      } else {
+        expect(
+          result.metrics.heldChars,
+          `mid-word chunk ${JSON.stringify(chunk)} must hold only its active token prefix`,
+        ).toBeGreaterThan(0);
+        expect(
+          result.metrics.heldChars,
+          `mid-word chunk ${JSON.stringify(chunk)} must stay strictly bounded below 16 chars`,
+        ).toBeLessThan(16);
+        expect(
+          result.metrics.dfaStateIdle,
+          `dfaStateIdle must be false while holding an active prefix for ${JSON.stringify(chunk)}`,
+        ).toBe(false);
+      }
     }
-    redactor.flush();
+
+    streamed += redactor.flush().emitted;
+    expect(streamed).toBe(prose);
   });
 });

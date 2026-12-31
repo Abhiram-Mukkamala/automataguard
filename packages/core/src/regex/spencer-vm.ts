@@ -1,38 +1,26 @@
-/**
- * @file spencer-vm.ts
- * @description Step-counted Spencer backtracking regex VM.
- * Used for live ReDoS step-race visualization and demonstrating catastrophic backtracking.
- * Zero native RegExp usage.
- */
+/** Step-counted backtracking simulator used only by the ReDoS proof lab. */
 
-import type { ASTNode } from '../types.ts';
+import type { RegexAstNode } from '../types.ts';
 
 export interface SpencerMatchResult {
-  matched: boolean;
-  steps: number;
-  maxStackDepth: number;
-  timedOut: boolean;
+  readonly matched: boolean;
+  readonly steps: number;
+  readonly maxStackDepth: number;
+  readonly timedOut: boolean;
 }
 
 export class SpencerVM {
-  private readonly ast: ASTNode;
-  private readonly stepLimit: number;
   private steps = 0;
   private maxDepth = 0;
   private timedOut = false;
 
-  constructor(ast: ASTNode, stepLimit = 100_000) {
-    this.ast = ast;
-    this.stepLimit = stepLimit;
-  }
+  constructor(private readonly ast: RegexAstNode, private readonly stepLimit = 100_000) {}
 
   public match(input: string): SpencerMatchResult {
     this.steps = 0;
     this.maxDepth = 0;
     this.timedOut = false;
-
-    const matched = this.evalNode(this.ast, input, 0, (pos) => pos === input.length, 0);
-
+    const matched = this.evalNode(this.ast, input, 0, (position) => position === input.length, 0);
     return {
       matched: !this.timedOut && matched,
       steps: this.steps,
@@ -42,161 +30,128 @@ export class SpencerVM {
   }
 
   private evalNode(
-    node: ASTNode,
+    node: RegexAstNode,
     input: string,
-    pos: number,
-    cont: (nextPos: number) => boolean,
+    position: number,
+    continuation: (nextPosition: number) => boolean,
     depth: number,
   ): boolean {
     this.steps++;
-    if (depth > this.maxDepth) this.maxDepth = depth;
-
+    this.maxDepth = Math.max(this.maxDepth, depth);
     if (this.steps >= this.stepLimit) {
       this.timedOut = true;
       return false;
     }
 
-    switch (node.type) {
+    switch (node.kind) {
       case 'empty':
-        return cont(pos);
-
+        return continuation(position);
       case 'literal': {
-        if (pos >= input.length) return false;
-        const cp = input.codePointAt(pos)!;
-        if (cp !== node.codePoint) return false;
-        const charLen = cp > 0xffff ? 2 : 1;
-        return cont(pos + charLen);
+        const codePoint = input.codePointAt(position);
+        if (codePoint === undefined || codePoint !== node.codePoint) return false;
+        return continuation(position + (codePoint > 0xffff ? 2 : 1));
       }
-
-      case 'class': {
-        if (pos >= input.length) return false;
-        const cp = input.codePointAt(pos)!;
-        let inRange = false;
-        for (const r of node.ranges) {
-          if (cp >= r.start && cp <= r.end) {
-            inRange = true;
-            break;
-          }
-        }
-        const matches = node.negated ? !inRange : inRange;
-        if (!matches) return false;
-        const charLen = cp > 0xffff ? 2 : 1;
-        return cont(pos + charLen);
+      case 'charClass': {
+        const codePoint = input.codePointAt(position);
+        if (codePoint === undefined) return false;
+        const inside = node.ranges.some(([start, end]) => codePoint >= start && codePoint <= end);
+        if (node.negated === inside) return false;
+        return continuation(position + (codePoint > 0xffff ? 2 : 1));
       }
-
+      case 'dot': {
+        const codePoint = input.codePointAt(position);
+        if (codePoint === undefined || isLineTerminator(codePoint)) return false;
+        return continuation(position + (codePoint > 0xffff ? 2 : 1));
+      }
       case 'concat': {
-        const evalConcat = (idx: number, currentPos: number): boolean => {
+        const evaluateChild = (index: number, nextPosition: number): boolean => {
           if (this.timedOut) return false;
-          if (idx >= node.children.length) {
-            return cont(currentPos);
-          }
-          return this.evalNode(
-            node.children[idx],
+          if (index >= node.children.length) return continuation(nextPosition);
+          const child = node.children[index];
+          return child !== undefined && this.evalNode(
+            child,
             input,
-            currentPos,
-            (nextPos) => evalConcat(idx + 1, nextPos),
+            nextPosition,
+            (end) => evaluateChild(index + 1, end),
             depth + 1,
           );
         };
-        return evalConcat(0, pos);
+        return evaluateChild(0, position);
       }
-
-      case 'alt': {
-        for (const child of node.children) {
+      case 'alt':
+        for (const branch of node.branches) {
+          if (this.evalNode(branch, input, position, continuation, depth + 1)) return true;
           if (this.timedOut) return false;
-          // Backtracking branch: try branch with continuation
-          if (this.evalNode(child, input, pos, cont, depth + 1)) {
-            return true;
-          }
         }
         return false;
-      }
-
-      case 'star': {
-        // Star evaluates 0 or more repetitions
-        const evalStar = (currentPos: number): boolean => {
-          if (this.timedOut) return false;
-          // Greedy: try matching another repetition first
-          const tryNext = this.evalNode(
-            node.child,
-            input,
-            currentPos,
-            (afterPos) => {
-              if (afterPos === currentPos) return false; // Prevent zero-length loop freeze
-              return evalStar(afterPos);
-            },
-            depth + 1,
-          );
-          if (tryNext) return true;
-          // Backtrack to continuation
-          return cont(currentPos);
-        };
-        return evalStar(pos);
-      }
-
-      case 'plus': {
-        // Plus matches 1 or more
-        return this.evalNode(
-          node.child,
-          input,
-          pos,
-          (afterPos) => {
-            const starNode: ASTNode = { type: 'star', child: node.child, greedy: node.greedy };
-            return this.evalNode(starNode, input, afterPos, cont, depth + 1);
-          },
-          depth + 1,
-        );
-      }
-
-      case 'quest': {
-        // Try matching child, then backtrack to continuation
-        if (this.evalNode(node.child, input, pos, cont, depth + 1)) {
-          return true;
-        }
-        return cont(pos);
-      }
-
-      case 'repeat': {
-        const evalRep = (count: number, currentPos: number): boolean => {
-          if (this.timedOut) return false;
-          if (count >= node.min) {
-            if (count >= node.max) {
-              return cont(currentPos);
-            }
-            // Can continue or try more
-            const tryMore = this.evalNode(
-              node.child,
-              input,
-              currentPos,
-              (afterPos) => (afterPos > currentPos ? evalRep(count + 1, afterPos) : false),
-              depth + 1,
-            );
-            if (tryMore) return true;
-            return cont(currentPos);
-          }
-          return this.evalNode(
-            node.child,
-            input,
-            currentPos,
-            (afterPos) => (afterPos > currentPos ? evalRep(count + 1, afterPos) : false),
-            depth + 1,
-          );
-        };
-        return evalRep(0, pos);
-      }
-
+      case 'repeat':
+        return this.evalRepeat(node, input, position, continuation, depth);
+      case 'group':
+        return this.evalNode(node.child, input, position, continuation, depth + 1);
       case 'anchor': {
-        if (node.kind === 'start') {
-          return pos === 0 ? cont(pos) : false;
-        }
-        if (node.kind === 'end') {
-          return pos === input.length ? cont(pos) : false;
-        }
-        return cont(pos);
+        const matched = node.anchor === 'start'
+          ? position === 0
+          : node.anchor === 'end'
+            ? position === input.length
+            : isWordBoundary(input, position) === (node.anchor === 'wordBoundary');
+        return matched && continuation(position);
       }
-
       case 'lookaround':
-        return cont(pos);
+      case 'intersect':
+        // The educational backtracking simulator does not model assertions or Boolean regex ops.
+        return false;
     }
   }
+
+  private evalRepeat(
+    node: Extract<RegexAstNode, { readonly kind: 'repeat' }>,
+    input: string,
+    position: number,
+    continuation: (nextPosition: number) => boolean,
+    depth: number,
+  ): boolean {
+    const max = node.max ?? Number.POSITIVE_INFINITY;
+    const repeat = (count: number, currentPosition: number): boolean => {
+      if (this.timedOut) return false;
+      const canStop = count >= node.min;
+      if (node.lazy && canStop && continuation(currentPosition)) return true;
+      if (count < max) {
+        const advanced = this.evalNode(
+          node.child,
+          input,
+          currentPosition,
+          (nextPosition) => nextPosition > currentPosition && repeat(count + 1, nextPosition),
+          depth + 1,
+        );
+        if (advanced) return true;
+      }
+      return canStop && continuation(currentPosition);
+    };
+    return repeat(0, position);
+  }
+}
+
+function isLineTerminator(codePoint: number): boolean {
+  return codePoint === 0x0a || codePoint === 0x0d || codePoint === 0x2028 || codePoint === 0x2029;
+}
+
+function isWord(codePoint: number | undefined): boolean {
+  if (codePoint === undefined) return false;
+  return (
+    (codePoint >= 0x30 && codePoint <= 0x39) ||
+    (codePoint >= 0x41 && codePoint <= 0x5a) ||
+    (codePoint >= 0x61 && codePoint <= 0x7a) ||
+    codePoint === 0x5f
+  );
+}
+
+function isWordBoundary(input: string, position: number): boolean {
+  const previousOffset = position > 0 ? position - (isLowSurrogate(input.charCodeAt(position - 1)) ? 2 : 1) : 0;
+  const previous = position > 0 ? input.codePointAt(previousOffset) : undefined;
+  const current = position < input.length ? input.codePointAt(position) : undefined;
+  return isWord(previous) !== isWord(current);
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
 }

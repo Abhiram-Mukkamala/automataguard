@@ -9,15 +9,19 @@ import type { VaultEntryMeta, EntityType, GuardBoundary, RedactionMode } from '.
 
 export interface StoredVaultItem {
   meta: VaultEntryMeta;
-  iv: Uint8Array;
-  ciphertext: Uint8Array;
+  iv: Uint8Array<ArrayBuffer>;
+  ciphertext: Uint8Array<ArrayBuffer>;
+  additionalData: Uint8Array<ArrayBuffer>;
 }
 
 export class EphemeralAeadVault {
   private key: CryptoKey | null = null;
   private hmacKey: CryptoKey | null = null;
   private readonly store = new Map<string, StoredVaultItem>();
+  private readonly usedIvs = new Set<string>();
   private initialized = false;
+
+  constructor(private readonly sessionId = createSessionId()) {}
 
   public async init(): Promise<void> {
     if (this.initialized) return;
@@ -45,8 +49,10 @@ export class EphemeralAeadVault {
    */
   public async computeBlindedFingerprint(rawSecret: string): Promise<string> {
     await this.init();
+    const hmacKey = this.hmacKey;
+    if (hmacKey === null) throw new Error('HMAC key initialization failed');
     const enc = new TextEncoder();
-    const signature = await crypto.subtle.sign('HMAC', this.hmacKey!, enc.encode(rawSecret));
+    const signature = await crypto.subtle.sign('HMAC', hmacKey, enc.encode(rawSecret));
     const hashArray = Array.from(new Uint8Array(signature));
     // Return first 16 hex characters
     return hashArray
@@ -69,11 +75,16 @@ export class EphemeralAeadVault {
   ): Promise<VaultEntryMeta> {
     await this.init();
     const enc = new TextEncoder();
-    const iv = crypto.getRandomValues(new Uint8Array(12)); // 96-bit AES-GCM IV
+    const key = this.key;
+    if (key === null) throw new Error('AES key initialization failed');
+    const iv = this.generateUniqueIv();
+    const additionalData = enc.encode(
+      `${this.sessionId}|${details.boundary}|${details.entityType}|${tokenId}`,
+    );
 
     const ciphertext = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv },
-      this.key!,
+      { name: 'AES-GCM', iv, additionalData },
+      key,
       enc.encode(rawSecret),
     );
 
@@ -92,6 +103,7 @@ export class EphemeralAeadVault {
       meta,
       iv,
       ciphertext: new Uint8Array(ciphertext),
+      additionalData,
     });
 
     return meta;
@@ -104,11 +116,13 @@ export class EphemeralAeadVault {
     await this.init();
     const item = this.store.get(tokenId);
     if (!item) return null;
+    const key = this.key;
+    if (key === null) return null;
 
     try {
       const decrypted = await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: item.iv },
-        this.key!,
+        { name: 'AES-GCM', iv: item.iv, additionalData: item.additionalData },
+        key,
         item.ciphertext,
       );
       return new TextDecoder().decode(decrypted);
@@ -130,8 +144,23 @@ export class EphemeralAeadVault {
    */
   public destroy(): void {
     this.store.clear();
+    this.usedIvs.clear();
     this.key = null;
     this.hmacKey = null;
     this.initialized = false;
   }
+
+  private generateUniqueIv(): Uint8Array<ArrayBuffer> {
+    for (;;) {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const key = Array.from(iv, (byte) => byte.toString(16).padStart(2, '0')).join('');
+      if (this.usedIvs.has(key)) continue;
+      this.usedIvs.add(key);
+      return iv;
+    }
+  }
+}
+
+function createSessionId(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }

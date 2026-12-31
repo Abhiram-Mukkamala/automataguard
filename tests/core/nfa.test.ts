@@ -1,55 +1,51 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
-import { parseRegex } from '../../packages/core/src/regex/parser.ts';
+import { test, expect } from 'vitest';
+import { parseAst } from './parse-helper.ts';
 import { compileNFA, PikeVM } from '../../packages/core/src/regex/nfa.ts';
 
 test('NFA & PikeVM - Basic Matching', () => {
-  const ast = parseRegex('foo|bar');
+  const ast = parseAst('foo|bar');
   const nfa = compileNFA(ast);
   const vm = new PikeVM(nfa);
 
-  assert.strictEqual(vm.test('foo'), true);
-  assert.strictEqual(vm.test('bar'), true);
-  assert.strictEqual(vm.test('baz'), false);
-  assert.strictEqual(vm.test('fo'), false);
+  expect(vm.test('foo')).toBe(true);
+  expect(vm.test('bar')).toBe(true);
+  expect(vm.test('baz')).toBe(false);
+  expect(vm.test('fo')).toBe(false);
 });
 
 test('NFA & PikeVM - Aadhaar-like 12-digit pattern', () => {
-  const ast = parseRegex('\\d{12}');
+  const ast = parseAst('\\d{12}');
   const nfa = compileNFA(ast);
   const vm = new PikeVM(nfa);
 
-  assert.strictEqual(vm.test('123456789012'), true);
-  assert.strictEqual(vm.test('12345678901'), false);
-  assert.strictEqual(vm.test('1234567890123'), false);
-  assert.strictEqual(vm.test('1234abcd5678'), false);
+  expect(vm.test('123456789012')).toBe(true);
+  expect(vm.test('12345678901')).toBe(false);
+  expect(vm.test('1234567890123')).toBe(false);
+  expect(vm.test('1234abcd5678')).toBe(false);
 });
 
 test('NFA & PikeVM - Substring Search', () => {
-  const ast = parseRegex('sk-[a-zA-Z0-9]{8}');
+  const ast = parseAst('sk-[a-zA-Z0-9]{8}');
   const nfa = compileNFA(ast);
   const vm = new PikeVM(nfa);
 
   const text = 'Bearer sk-abcdef12 in authorization header';
   const match = vm.search(text);
 
-  assert.ok(match !== null);
-  assert.strictEqual(text.slice(match.start, match.end), 'sk-abcdef12');
+  expect(match).not.toBeNull();
+  expect(text.slice(match!.start, match!.end)).toBe('sk-abcdef12');
 });
 
 test('NFA & PikeVM - ReDoS Immunity Linear Execution Guarantee', () => {
-  // Vulnerable pattern that causes catastrophic backtracking in Spencer engines: (a+)+b
-  const ast = parseRegex('(a+)+b');
+  const ast = parseAst('(a+)+b');
   const nfa = compileNFA(ast);
   const vm = new PikeVM(nfa);
 
   const t0 = performance.now();
-  // 30 'a's without 'b' at the end. In V8 RegExp this would take >1 second or freeze.
   const input = 'a'.repeat(30);
   const matched = vm.test(input);
   const elapsed = performance.now() - t0;
 
-  assert.strictEqual(matched, false);
-  // Guarantee linear time: must finish in under 20 milliseconds
-  assert.ok(elapsed < 20, `Execution took ${elapsed}ms, expected < 20ms linear time`);
+  expect(matched).toBe(false);
+  expect(elapsed).toBeLessThan(20);
 });

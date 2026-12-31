@@ -1,0 +1,22 @@
+@import "tailwindcss";
+@import "./styles/tokens.css";
+
+@theme {
+  --color-canvas: #F7F8FA;
+  --color-pane: #FFFFFF;
+  --color-hairline: #E2E6EC;
+  --color-primary: #111418;
+  --color-muted: #525C68;
+  --color-cobalt: #0F52BA;
+  --color-crimson: #C62828;
+  --color-emerald: #157347;
+
+  --font-sans: "IBM Plex Sans", sans-serif;
+  --font-mono: "IBM Plex Mono", monospace;
+}
+
+body {
+  background-color: var(--color-canvas);
+  color: var(--color-primary);
+  font-family: var(--font-sans);
+}

@@ -1,453 +1,662 @@
 /**
- * @file nfa.ts
- * @description Thompson NFA compiler and PikeVM linear execution engine.
- * Guarantees O(mn) worst-case linear time execution with zero backtracking.
- * Zero native RegExp usage.
+ * Thompson NFA construction and Pike style NFA simulation.
+ * All execution is state-set based and never uses backtracking.
  */
 
-import type { ASTNode, CharRange, NFA, NFAState, NFAStateId, NFATransition } from '../types.ts';
+import type {
+  CharRange,
+  MintermPartition,
+  NFA,
+  NFAState,
+  NFAStateId,
+  NFATransition,
+  RegexAstNode,
+} from '../types.ts';
 
 interface SubNFA {
-  start: NFAStateId;
-  accept: NFAStateId;
+  readonly start: NFAStateId;
+  readonly accept: NFAStateId;
 }
+
+interface LookaroundGate {
+  readonly child: NFA;
+  readonly direction: 'ahead' | 'behind';
+  readonly positive: boolean;
+}
+
+const LOOKAROUND_GATES = new WeakMap<NFA, ReadonlyMap<NFAStateId, ReadonlyMap<NFAStateId, LookaroundGate>>>();
+const MAX_REPEAT_COPIES = 4096;
+const MAX_INTERSECTION_STATES = 65536;
 
 export class ThompsonCompiler {
   private states: NFAState[] = [];
+  private readonly pendingGates = new Map<NFAStateId, Map<NFAStateId, LookaroundGate>>();
+  private readonly partitionClasses: readonly (readonly CharRange[])[];
+
+  constructor(private readonly partition?: MintermPartition) {
+    const classes: CharRange[][] = [];
+    if (partition !== undefined) {
+      for (let id = 0; id < partition.classCount; id++) classes.push([]);
+      for (let index = 0; index < partition.classIds.length; index++) {
+        const id = partition.classIds[index];
+        const start = partition.boundaries[index];
+        const next = partition.boundaries[index + 1];
+        if (id !== undefined && start !== undefined && next !== undefined) {
+          classes[id]?.push([start, next - 1]);
+        }
+      }
+    }
+    this.partitionClasses = classes;
+  }
 
   private newState(isAccept = false): NFAStateId {
     const id = this.states.length;
-    this.states.push({
-      id,
-      transitions: [],
-      isAccept,
-    });
+    this.states.push({ id, transitions: [], isAccept });
     return id;
   }
 
   private addTransition(from: NFAStateId, transition: NFATransition): void {
-    this.states[from].transitions.push(transition);
+    const state = this.states[from];
+    if (state !== undefined) state.transitions.push(transition);
   }
 
-  private addEpsilon(from: NFAStateId, to: NFAStateId): void {
+  private addEpsilon(from: NFAStateId, to: NFAStateId, gate?: LookaroundGate): void {
     this.addTransition(from, { type: 'epsilon', to });
+    if (gate !== undefined) {
+      let outgoing = this.pendingGates.get(from);
+      if (outgoing === undefined) {
+        outgoing = new Map();
+        this.pendingGates.set(from, outgoing);
+      }
+      outgoing.set(to, gate);
+    }
   }
 
-  public compile(ast: ASTNode, ruleId?: string): NFA {
+  private addRange(from: NFAStateId, to: NFAStateId, start: number, end: number): void {
+    this.addTransition(from, { type: 'range', to, start, end });
+    if (this.partition === undefined) return;
+    for (let mintermId = 0; mintermId < this.partition.classCount; mintermId++) {
+      const ranges = this.partitionClasses[mintermId] ?? [];
+      if (ranges.some((range) => range[0] <= end && range[1] >= start)) {
+        this.addTransition(from, { type: 'minterm', to, mintermId });
+      }
+    }
+  }
+
+  public compile(ast: RegexAstNode, ruleId?: string): NFA {
     this.states = [];
+    this.pendingGates.clear();
     const sub = this.compileNode(ast);
-    this.states[sub.accept].isAccept = true;
-    if (ruleId) {
-      this.states[sub.accept].ruleId = ruleId;
+    const accept = this.states[sub.accept];
+    if (accept !== undefined) {
+      accept.isAccept = true;
+      if (ruleId !== undefined) accept.ruleId = ruleId;
     }
-
+    if (ruleId !== undefined) {
+      for (const state of this.states) if (state.ruleId === undefined) state.ruleId = ruleId;
+    }
     const acceptStates = new Set<NFAStateId>();
-    for (const s of this.states) {
-      if (s.isAccept) acceptStates.add(s.id);
-    }
-
-    return {
-      startState: sub.start,
-      states: this.states,
-      acceptStates,
-    };
+    for (const state of this.states) if (state.isAccept) acceptStates.add(state.id);
+    const nfa: NFA = { startState: sub.start, states: this.states, acceptStates };
+    LOOKAROUND_GATES.set(nfa, cloneGates(this.pendingGates));
+    return nfa;
   }
 
-  private compileNode(node: any): SubNFA {
-    const kind = node.kind || node.type;
-
-    switch (kind) {
+  private compileNode(node: RegexAstNode): SubNFA {
+    switch (node.kind) {
       case 'empty': {
         const start = this.newState();
         const accept = this.newState();
         this.addEpsilon(start, accept);
         return { start, accept };
       }
-
       case 'literal': {
         const start = this.newState();
         const accept = this.newState();
-        this.addTransition(start, {
-          type: 'range',
-          start: node.codePoint,
-          end: node.codePoint,
-          to: accept,
-        });
+        this.addRange(start, accept, node.codePoint, node.codePoint);
         return { start, accept };
       }
-
-      case 'charClass':
-      case 'class': {
+      case 'charClass': {
         const start = this.newState();
         const accept = this.newState();
-        const normalizedRanges: { start: number; end: number }[] = [];
-        if (node.ranges) {
-          for (const r of node.ranges) {
-            const startCp = Array.isArray(r) ? r[0] : r.start;
-            const endCp = Array.isArray(r) ? r[1] : r.end;
-            normalizedRanges.push({ start: startCp, end: endCp });
-          }
-        }
-
-        if (node.negated) {
-          // Invert the ranges over 0x00..0x10FFFF
-          const inverted = this.invertRanges(normalizedRanges);
-          for (const r of inverted) {
-            this.addTransition(start, {
-              type: 'range',
-              start: r.start,
-              end: r.end,
-              to: accept,
-            });
-          }
-        } else {
-          for (const r of normalizedRanges) {
-            this.addTransition(start, {
-              type: 'range',
-              start: r.start,
-              end: r.end,
-              to: accept,
-            });
-          }
+        for (const [rangeStart, rangeEnd] of node.negated ? complement(node.ranges) : node.ranges) {
+          this.addRange(start, accept, rangeStart, rangeEnd);
         }
         return { start, accept };
       }
-
       case 'dot': {
         const start = this.newState();
         const accept = this.newState();
-        this.addTransition(start, { type: 'range', start: 0x00, end: 0x09, to: accept });
-        this.addTransition(start, { type: 'range', start: 0x0b, end: 0x0c, to: accept });
-        this.addTransition(start, { type: 'range', start: 0x0e, end: 0x10ffff, to: accept });
+        this.addRange(start, accept, 0, 0x09);
+        this.addRange(start, accept, 0x0b, 0x0c);
+        this.addRange(start, accept, 0x0e, 0x10ffff);
         return { start, accept };
       }
-
       case 'concat': {
-        const children = node.children || [];
-        if (children.length === 0) {
-          return this.compileNode({ kind: 'empty' });
+        if (node.children.length === 0) return this.compileNode({ kind: 'empty' });
+        let result = this.compileNode(node.children[0] ?? { kind: 'empty' });
+        for (let index = 1; index < node.children.length; index++) {
+          const child = node.children[index];
+          if (child === undefined) continue;
+          const next = this.compileNode(child);
+          this.addEpsilon(result.accept, next.start);
+          result = { start: result.start, accept: next.accept };
         }
-        let current = this.compileNode(children[0]);
-        for (let i = 1; i < children.length; i++) {
-          const next = this.compileNode(children[i]);
-          this.addEpsilon(current.accept, next.start);
-          current = { start: current.start, accept: next.accept };
-        }
-        return current;
+        return result;
       }
-
       case 'alt': {
-        const branches = node.branches || node.children || [];
-        if (branches.length === 0) {
-          return this.compileNode({ kind: 'empty' });
+        const start = this.newState();
+        const accept = this.newState();
+        if (node.branches.length === 0) {
+          this.addEpsilon(start, accept);
+          return { start, accept };
         }
-        const start = this.newState();
-        const accept = this.newState();
-
-        for (const child of branches) {
-          const sub = this.compileNode(child);
-          this.addEpsilon(start, sub.start);
-          this.addEpsilon(sub.accept, accept);
+        for (const branch of node.branches) {
+          const child = this.compileNode(branch);
+          this.addEpsilon(start, child.start);
+          this.addEpsilon(child.accept, accept);
         }
         return { start, accept };
       }
-
-      case 'star': {
-        const start = this.newState();
-        const accept = this.newState();
-        const sub = this.compileNode(node.child);
-
-        this.addEpsilon(start, sub.start);
-        this.addEpsilon(start, accept);
-        this.addEpsilon(sub.accept, sub.start);
-        this.addEpsilon(sub.accept, accept);
-        return { start, accept };
-      }
-
-      case 'plus': {
-        const start = this.newState();
-        const accept = this.newState();
-        const sub = this.compileNode(node.child);
-
-        this.addEpsilon(start, sub.start);
-        this.addEpsilon(sub.accept, sub.start);
-        this.addEpsilon(sub.accept, accept);
-        return { start, accept };
-      }
-
-      case 'quest': {
-        const start = this.newState();
-        const accept = this.newState();
-        const sub = this.compileNode(node.child);
-
-        this.addEpsilon(start, sub.start);
-        this.addEpsilon(start, accept);
-        this.addEpsilon(sub.accept, accept);
-        return { start, accept };
-      }
-
-      case 'repeat': {
+      case 'repeat':
         return this.compileRepeat(node.child, node.min, node.max);
-      }
-
-      case 'group': {
+      case 'group':
         return this.compileNode(node.child);
-      }
-
       case 'anchor': {
         const start = this.newState();
         const accept = this.newState();
-        const aKind = node.anchor || node.kind;
-        this.addTransition(start, {
-          type: 'anchor',
-          kind: aKind === 'wordBoundary' ? 'word_boundary' : aKind === 'nonWordBoundary' ? 'non_word_boundary' : aKind,
-          to: accept,
-        });
+        const kind = node.anchor === 'wordBoundary'
+          ? 'word_boundary'
+          : node.anchor === 'nonWordBoundary'
+            ? 'non_word_boundary'
+            : node.anchor;
+        this.addTransition(start, { type: 'anchor', kind, to: accept });
         return { start, accept };
       }
-
       case 'lookaround': {
         const start = this.newState();
         const accept = this.newState();
-        this.addEpsilon(start, accept);
+        const child = new ThompsonCompiler(this.partition).compile(node.child);
+        this.addEpsilon(start, accept, { child, direction: node.direction, positive: node.positive });
         return { start, accept };
       }
-    }
-    return this.compileNode({ kind: 'empty' });
-  }
-
-  private compileRepeat(child: any, min: number, max: number | null): SubNFA {
-    if (min === 0 && max === 0) {
-      return this.compileNode({ kind: 'empty' });
-    }
-
-    const items: SubNFA[] = [];
-    for (let i = 0; i < min; i++) {
-      items.push(this.compileNode(child));
-    }
-
-    if (max === null || max === Infinity) {
-      const start = this.newState();
-      const accept = this.newState();
-      const sub = this.compileNode(child);
-      this.addEpsilon(start, sub.start);
-      this.addEpsilon(start, accept);
-      this.addEpsilon(sub.accept, sub.start);
-      this.addEpsilon(sub.accept, accept);
-      items.push({ start, accept });
-    } else {
-      for (let i = min; i < max; i++) {
-        const start = this.newState();
-        const accept = this.newState();
-        const sub = this.compileNode(child);
-        this.addEpsilon(start, sub.start);
-        this.addEpsilon(start, accept);
-        this.addEpsilon(sub.accept, accept);
-        items.push({ start, accept });
+      case 'intersect': {
+        const left = this.compileNode(node.left);
+        const right = this.compileNode(node.right);
+        return this.compileIntersection(left, right);
       }
     }
-
-    if (items.length === 0) {
-      return this.compileNode({ kind: 'empty' });
-    }
-
-    let current = items[0];
-    for (let i = 1; i < items.length; i++) {
-      const next = items[i];
-      this.addEpsilon(current.accept, next.start);
-      current = { start: current.start, accept: next.accept };
-    }
-    return current;
   }
 
-  private invertRanges(ranges: CharRange[]): CharRange[] {
-    const sorted = [...ranges].sort((a, b) => a.start - b.start);
-    const inverted: CharRange[] = [];
-    let current = 0;
+  private compileRepeat(child: RegexAstNode, min: number, max: number | null): SubNFA {
+    if (min > MAX_REPEAT_COPIES || (max !== null && max > MAX_REPEAT_COPIES)) {
+      throw new RangeError(`Repeat count exceeds the ${MAX_REPEAT_COPIES} compilation limit`);
+    }
+    if (max !== null && max < min) throw new RangeError('Repeat maximum is less than its minimum');
 
-    for (const r of sorted) {
-      if (r.start > current) {
-        inverted.push({ start: current, end: r.start - 1 });
+    const start = this.newState();
+    let cursor = start;
+    for (let index = 0; index < min; index++) {
+      const required = this.compileNode(child);
+      this.addEpsilon(cursor, required.start);
+      cursor = required.accept;
+    }
+    const accept = this.newState();
+    if (max === min) {
+      this.addEpsilon(cursor, accept);
+      return { start, accept };
+    }
+    if (max === null) {
+      const repeated = this.compileNode(child);
+      this.addEpsilon(cursor, accept);
+      this.addEpsilon(cursor, repeated.start);
+      this.addEpsilon(repeated.accept, cursor);
+      return { start, accept };
+    }
+    for (let count = min; count < max; count++) {
+      const optional = this.compileNode(child);
+      const next = this.newState();
+      this.addEpsilon(cursor, next);
+      this.addEpsilon(cursor, optional.start);
+      this.addEpsilon(optional.accept, next);
+      cursor = next;
+    }
+    this.addEpsilon(cursor, accept);
+    return { start, accept };
+  }
+
+  private compileIntersection(left: SubNFA, right: SubNFA): SubNFA {
+    if (this.hasAssertions(left) || this.hasAssertions(right)) {
+      throw new RangeError('Intersection with anchors or lookarounds is not supported by the Thompson product');
+    }
+    const leftStart = this.epsilonClosure([left.start]);
+    const rightStart = this.epsilonClosure([right.start]);
+    const pairKey = (a: readonly number[], b: readonly number[]): string => `${a.join(',')}|${b.join(',')}`;
+    const productStart = this.newState();
+    const productAccept = this.newState();
+    const pairStates = new Map<string, { readonly left: readonly number[]; readonly right: readonly number[]; readonly state: number }>();
+    const initialKey = pairKey(leftStart, rightStart);
+    pairStates.set(initialKey, { left: leftStart, right: rightStart, state: productStart });
+    const queue: string[] = [initialKey];
+
+    while (queue.length > 0) {
+      const key = queue.shift();
+      if (key === undefined) break;
+      const pair = pairStates.get(key);
+      if (pair === undefined) continue;
+      if (pair.left.includes(left.accept) && pair.right.includes(right.accept)) {
+        this.addEpsilon(pair.state, productAccept);
       }
-      current = Math.max(current, r.end + 1);
-      if (current > 0x10ffff) break;
-    }
 
-    if (current <= 0x10ffff) {
-      inverted.push({ start: current, end: 0x10ffff });
+      const points = new Set<number>();
+      this.addTransitionBoundaries(pair.left, points);
+      this.addTransitionBoundaries(pair.right, points);
+      const boundaries = [...points].sort((a, b) => a - b);
+      for (let index = 0; index + 1 < boundaries.length; index++) {
+        const start = boundaries[index];
+        const nextBoundary = boundaries[index + 1];
+        if (start === undefined || nextBoundary === undefined || nextBoundary <= start) continue;
+        const leftNext = this.moveOnCodePoint(pair.left, start);
+        const rightNext = this.moveOnCodePoint(pair.right, start);
+        if (leftNext.length === 0 || rightNext.length === 0) continue;
+        const closedLeft = this.epsilonClosure(leftNext);
+        const closedRight = this.epsilonClosure(rightNext);
+        const nextKey = pairKey(closedLeft, closedRight);
+        let next = pairStates.get(nextKey);
+        if (next === undefined) {
+          if (pairStates.size >= MAX_INTERSECTION_STATES) {
+            throw new RangeError('Intersection product exceeds its bounded state limit');
+          }
+          const state = this.newState();
+          next = { left: closedLeft, right: closedRight, state };
+          pairStates.set(nextKey, next);
+          queue.push(nextKey);
+        }
+        this.addRange(pair.state, next.state, start, nextBoundary - 1);
+      }
     }
-    return inverted;
+    return { start: productStart, accept: productAccept };
+  }
+
+  private hasAssertions(sub: SubNFA): boolean {
+    const seen = new Set<number>();
+    const stack = [sub.start];
+    while (stack.length > 0) {
+      const stateId = stack.pop();
+      if (stateId === undefined || seen.has(stateId)) continue;
+      seen.add(stateId);
+      if ((this.pendingGates.get(stateId)?.size ?? 0) > 0) return true;
+      const state = this.states[stateId];
+      if (state === undefined) continue;
+      for (const transition of state.transitions) {
+        if (transition.type === 'anchor') return true;
+        if (transition.type === 'epsilon') stack.push(transition.to);
+        else if (transition.type === 'range' || transition.type === 'minterm') stack.push(transition.to);
+      }
+    }
+    return false;
+  }
+
+  private addTransitionBoundaries(stateIds: readonly number[], points: Set<number>): void {
+    for (const stateId of stateIds) {
+      const state = this.states[stateId];
+      if (state === undefined) continue;
+      for (const transition of state.transitions) {
+        if (transition.type !== 'range') continue;
+        points.add(transition.start);
+        if (transition.end < 0x10ffff) points.add(transition.end + 1);
+      }
+    }
+    if (points.size > 0) points.add(0x110000);
+  }
+
+  private moveOnCodePoint(stateIds: readonly number[], codePoint: number): number[] {
+    const next = new Set<number>();
+    for (const stateId of stateIds) {
+      const state = this.states[stateId];
+      if (state === undefined) continue;
+      for (const transition of state.transitions) {
+        if (transition.type === 'range' && codePoint >= transition.start && codePoint <= transition.end) {
+          next.add(transition.to);
+        }
+      }
+    }
+    return [...next].sort((a, b) => a - b);
+  }
+
+  private epsilonClosure(stateIds: readonly number[]): number[] {
+    const closed = new Set(stateIds);
+    const stack = [...stateIds];
+    while (stack.length > 0) {
+      const current = stack.pop();
+      if (current === undefined) break;
+      const state = this.states[current];
+      if (state === undefined) continue;
+      for (const transition of state.transitions) {
+        if (transition.type === 'epsilon' && !closed.has(transition.to)) {
+          closed.add(transition.to);
+          stack.push(transition.to);
+        }
+      }
+    }
+    return [...closed].sort((a, b) => a - b);
   }
 }
 
-/**
- * PikeVM Linear-Time Matcher
- * Simulates Thompson NFA in O(mn) time with zero backtracking.
- */
-export class PikeVM {
-  private readonly nfa: NFA;
-
-  constructor(nfa: NFA) {
-    this.nfa = nfa;
+function complement(ranges: readonly CharRange[]): readonly CharRange[] {
+  const ordered = [...ranges].sort((left, right) => left[0] - right[0]);
+  const result: [number, number][] = [];
+  let cursor = 0;
+  for (const [start, end] of ordered) {
+    if (start > cursor) result.push([cursor, start - 1]);
+    cursor = Math.max(cursor, end + 1);
+    if (cursor > 0x10ffff) break;
   }
+  if (cursor <= 0x10ffff) result.push([cursor, 0x10ffff]);
+  return result;
+}
 
-  /**
-   * Computes epsilon-closure of a set of NFA states, resolving anchors.
-   */
-  public epsilonClosure(
-    states: Set<NFAStateId>,
-    input: string,
-    pos: number,
-  ): Set<NFAStateId> {
+function cloneGates(
+  gates: ReadonlyMap<NFAStateId, ReadonlyMap<NFAStateId, LookaroundGate>>,
+): ReadonlyMap<NFAStateId, ReadonlyMap<NFAStateId, LookaroundGate>> {
+  const copy = new Map<NFAStateId, ReadonlyMap<NFAStateId, LookaroundGate>>();
+  for (const [state, outgoing] of gates) copy.set(state, new Map(outgoing));
+  return copy;
+}
+
+function gateFor(nfa: NFA, from: NFAStateId, to: NFAStateId): LookaroundGate | undefined {
+  return LOOKAROUND_GATES.get(nfa)?.get(from)?.get(to);
+}
+
+export function hasNfaAssertions(nfa: NFA): boolean {
+  if ((LOOKAROUND_GATES.get(nfa)?.size ?? 0) > 0) return true;
+  return nfa.states.some((state) => state.transitions.some((transition) => transition.type === 'anchor'));
+}
+
+/** PikeVM epsilon simulation with optional assertions. */
+export class PikeVM {
+  constructor(private readonly nfa: NFA) {}
+
+  public epsilonClosure(states: ReadonlySet<NFAStateId>, input: string, position: number): Set<NFAStateId> {
     const closure = new Set<NFAStateId>(states);
-    const stack = Array.from(states);
-
+    const stack = [...states];
     while (stack.length > 0) {
-      const stateId = stack.pop()!;
+      const stateId = stack.pop();
+      if (stateId === undefined) break;
       const state = this.nfa.states[stateId];
-
-      for (const t of state.transitions) {
-        if (t.type === 'epsilon') {
-          if (!closure.has(t.to)) {
-            closure.add(t.to);
-            stack.push(t.to);
+      if (state === undefined) continue;
+      for (const transition of state.transitions) {
+        if (transition.type === 'epsilon') {
+          const gate = gateFor(this.nfa, stateId, transition.to);
+          if (gate !== undefined && !this.satisfiesLookaround(gate, input, position)) continue;
+          if (!closure.has(transition.to)) {
+            closure.add(transition.to);
+            stack.push(transition.to);
           }
-        } else if (t.type === 'anchor') {
-          if (this.satisfiesAnchor(t.kind, input, pos)) {
-            if (!closure.has(t.to)) {
-              closure.add(t.to);
-              stack.push(t.to);
-            }
+        } else if (transition.type === 'anchor' && this.satisfiesAnchor(transition.kind, input, position)) {
+          if (!closure.has(transition.to)) {
+            closure.add(transition.to);
+            stack.push(transition.to);
           }
         }
       }
     }
-
     return closure;
+  }
+
+  private satisfiesLookaround(gate: LookaroundGate, input: string, position: number): boolean {
+    const matcher = new PikeVM(gate.child);
+    let found = false;
+    if (gate.direction === 'ahead') {
+      found = matcher.matchFrom(input, position, undefined);
+    } else {
+      const starts = codePointOffsets(input, position);
+      for (const start of starts) {
+        if (matcher.matchFrom(input, start, position)) {
+          found = true;
+          break;
+        }
+      }
+    }
+    return gate.positive ? found : !found;
   }
 
   private satisfiesAnchor(
     kind: 'start' | 'end' | 'word_boundary' | 'non_word_boundary',
     input: string,
-    pos: number,
+    position: number,
   ): boolean {
-    if (kind === 'start') {
-      return pos === 0;
-    }
-    if (kind === 'end') {
-      return pos === input.length;
-    }
-    if (kind === 'word_boundary' || kind === 'non_word_boundary') {
-      const prev = pos > 0 ? input.charCodeAt(pos - 1) : -1;
-      const curr = pos < input.length ? input.charCodeAt(pos) : -1;
-      const isWord = (c: number) =>
-        (c >= 0x30 && c <= 0x39) ||
-        (c >= 0x41 && c <= 0x5a) ||
-        (c >= 0x61 && c <= 0x7a) ||
-        c === 0x5f;
+    if (kind === 'start') return position === 0;
+    if (kind === 'end') return position === input.length;
+    const before = position > 0 ? input.codePointAt(previousCodePointOffset(input, position)) ?? -1 : -1;
+    const after = position < input.length ? input.codePointAt(position) ?? -1 : -1;
+    const boundary = isWord(before) !== isWord(after);
+    return kind === 'word_boundary' ? boundary : !boundary;
+  }
 
-      const boundary = isWord(prev) !== isWord(curr);
-      return kind === 'word_boundary' ? boundary : !boundary;
+  private matchFrom(input: string, start: number, requiredEnd: number | undefined): boolean {
+    let position = start;
+    let current = this.epsilonClosure(new Set([this.nfa.startState]), input, position);
+    if (this.accepts(current) && (requiredEnd === undefined || position === requiredEnd)) return true;
+    while (position < input.length) {
+      if (requiredEnd !== undefined && position >= requiredEnd) return false;
+      const codePoint = input.codePointAt(position);
+      if (codePoint === undefined) break;
+      const next = new Set<NFAStateId>();
+      for (const stateId of current) {
+        const state = this.nfa.states[stateId];
+        if (state === undefined) continue;
+        for (const transition of state.transitions) {
+          if (transition.type === 'range' && codePoint >= transition.start && codePoint <= transition.end) {
+            next.add(transition.to);
+          }
+        }
+      }
+      position += codePoint > 0xffff ? 2 : 1;
+      current = this.epsilonClosure(next, input, position);
+      if (this.accepts(current) && (requiredEnd === undefined || position === requiredEnd)) return true;
+      if (current.size === 0) return false;
     }
+    return requiredEnd === undefined && this.accepts(current);
+  }
+
+  private accepts(states: ReadonlySet<NFAStateId>): boolean {
+    for (const state of states) if (this.nfa.acceptStates.has(state)) return true;
     return false;
+  }
+
+  private acceptingRuleId(states: ReadonlySet<NFAStateId>): string | undefined {
+    for (const state of states) {
+      if (!this.nfa.acceptStates.has(state)) continue;
+      const ruleId = this.nfa.states[state]?.ruleId;
+      if (ruleId !== undefined) return ruleId;
+    }
+    return undefined;
   }
 
   public match(input: string): boolean {
     return this.test(input);
   }
 
-  /**
-   * Executes exact full-match or prefix-match on input.
-   */
   public test(input: string): boolean {
-    let current = this.epsilonClosure(new Set([this.nfa.startState]), input, 0);
+    const wordCount = Math.ceil(this.nfa.states.length / 32);
+    let current: Uint32Array<ArrayBufferLike> = new Uint32Array(wordCount);
+    setBit(current, this.nfa.startState);
+    let position = 0;
+    current = this.closeBits(current, input, position);
 
-    for (let i = 0; i < input.length; i++) {
-      const codePoint = input.codePointAt(i)!;
-      const next = new Set<NFAStateId>();
-
-      for (const stateId of current) {
+    while (position < input.length) {
+      const codePoint = input.codePointAt(position);
+      if (codePoint === undefined) break;
+      const next = new Uint32Array(wordCount);
+      for (let stateId = 0; stateId < this.nfa.states.length; stateId++) {
+        if (!hasBit(current, stateId)) continue;
         const state = this.nfa.states[stateId];
-        for (const t of state.transitions) {
-          if (t.type === 'range') {
-            if (codePoint >= t.start && codePoint <= t.end) {
-              next.add(t.to);
-            }
+        if (state === undefined) continue;
+        for (const transition of state.transitions) {
+          if (transition.type === 'range' && codePoint >= transition.start && codePoint <= transition.end) {
+            setBit(next, transition.to);
+          } else if (transition.type === 'char' && codePoint === transition.codePoint) {
+            setBit(next, transition.to);
           }
         }
       }
-
-      current = this.epsilonClosure(next, input, i + (codePoint > 0xffff ? 2 : 1));
-      if (current.size === 0) {
-        return false;
-      }
-      if (codePoint > 0xffff) {
-        i++; // skip surrogate pair
-      }
+      position += codePoint > 0xffff ? 2 : 1;
+      current = this.closeBits(next, input, position);
+      if (isEmptyBits(current)) return false;
     }
-
-    for (const s of current) {
-      if (this.nfa.acceptStates.has(s)) {
-        return true;
-      }
-    }
+    for (const stateId of this.nfa.acceptStates) if (hasBit(current, stateId)) return true;
     return false;
   }
 
-  /**
-   * Searches for the first match span [start, end] in the input string.
-   */
-  public search(input: string): { start: number; end: number } | null {
-    // Unanchored search: try each start position
-    for (let start = 0; start <= input.length; start++) {
-      let current = this.epsilonClosure(new Set([this.nfa.startState]), input, start);
-      let lastMatchEnd: number | null = null;
+  private closeBits(bits: Uint32Array, input: string, position: number): Uint32Array {
+    const states = new Set<NFAStateId>();
+    for (let stateId = 0; stateId < this.nfa.states.length; stateId++) {
+      if (hasBit(bits, stateId)) states.add(stateId);
+    }
+    const closed = this.epsilonClosure(states, input, position);
+    const result = new Uint32Array(bits.length);
+    for (const stateId of closed) setBit(result, stateId);
+    return result;
+  }
 
-      for (const s of current) {
-        if (this.nfa.acceptStates.has(s)) {
-          lastMatchEnd = start;
-          break;
-        }
+  public search(input: string): { readonly start: number; readonly end: number; readonly ruleId?: string } | null {
+    for (const start of codePointOffsets(input, input.length)) {
+      let position = start;
+      let current = this.epsilonClosure(new Set([this.nfa.startState]), input, position);
+      const firstRuleId = this.acceptingRuleId(current);
+      if (this.accepts(current)) {
+        return { start, end: position, ...(firstRuleId === undefined ? {} : { ruleId: firstRuleId }) };
       }
-
-      for (let i = start; i < input.length; i++) {
-        const codePoint = input.codePointAt(i)!;
+      while (position < input.length) {
+        const codePoint = input.codePointAt(position);
+        if (codePoint === undefined) break;
         const next = new Set<NFAStateId>();
-
         for (const stateId of current) {
           const state = this.nfa.states[stateId];
-          for (const t of state.transitions) {
-            if (t.type === 'range') {
-              if (codePoint >= t.start && codePoint <= t.end) {
-                next.add(t.to);
-              }
+          if (state === undefined) continue;
+          for (const transition of state.transitions) {
+            if (transition.type === 'range' && codePoint >= transition.start && codePoint <= transition.end) {
+              next.add(transition.to);
             }
           }
         }
-
-        const nextCharPos = i + (codePoint > 0xffff ? 2 : 1);
-        current = this.epsilonClosure(next, input, nextCharPos);
-
-        for (const s of current) {
-          if (this.nfa.acceptStates.has(s)) {
-            lastMatchEnd = nextCharPos;
-            break;
-          }
+        position += codePoint > 0xffff ? 2 : 1;
+        current = this.epsilonClosure(next, input, position);
+        const ruleId = this.acceptingRuleId(current);
+        if (this.accepts(current)) {
+          return { start, end: position, ...(ruleId === undefined ? {} : { ruleId }) };
         }
-
         if (current.size === 0) break;
-        if (codePoint > 0xffff) i++;
-      }
-
-      if (lastMatchEnd !== null) {
-        return { start, end: lastMatchEnd };
       }
     }
-
     return null;
   }
 }
 
-export function compileNFA(ast: ASTNode, ruleId?: string): NFA {
-  return new ThompsonCompiler().compile(ast, ruleId);
+function setBit(bits: Uint32Array, stateId: number): void {
+  const word = Math.floor(stateId / 32);
+  const current = bits[word];
+  if (current !== undefined) bits[word] = current | (1 << (stateId % 32));
+}
+
+function hasBit(bits: Uint32Array, stateId: number): boolean {
+  const word = bits[Math.floor(stateId / 32)] ?? 0;
+  return (word & (1 << (stateId % 32))) !== 0;
+}
+
+function isEmptyBits(bits: Uint32Array): boolean {
+  for (const word of bits) if (word !== 0) return false;
+  return true;
+}
+
+export function combineNFAs(nfas: readonly NFA[]): NFA {
+  const states: NFAState[] = [];
+  const acceptStates = new Set<NFAStateId>();
+  const offsets: number[] = [];
+  let offset = 0;
+
+  for (const nfa of nfas) {
+    offsets.push(offset);
+    for (const state of nfa.states) {
+      const transitions = state.transitions.map((transition): NFATransition => {
+        const to = transition.to + offset;
+        switch (transition.type) {
+          case 'epsilon':
+            return { type: 'epsilon', to };
+          case 'char':
+            return { type: 'char', to, codePoint: transition.codePoint };
+          case 'range':
+            return { type: 'range', to, start: transition.start, end: transition.end };
+          case 'minterm':
+            return { type: 'minterm', to, mintermId: transition.mintermId };
+          case 'anchor':
+            return { type: 'anchor', to, kind: transition.kind };
+        }
+      });
+      states.push({
+        id: state.id + offset,
+        transitions,
+        isAccept: state.isAccept,
+        ...(state.ruleId === undefined ? {} : { ruleId: state.ruleId }),
+      });
+      if (nfa.acceptStates.has(state.id)) acceptStates.add(state.id + offset);
+    }
+    offset += nfa.states.length;
+  }
+
+  const startState = states.length;
+  const transitions: NFATransition[] = nfas.map((nfa, index) => ({
+    type: 'epsilon',
+    to: nfa.startState + (offsets[index] ?? 0),
+  }));
+  states.push({ id: startState, transitions, isAccept: false });
+  const combined: NFA = { startState, states, acceptStates };
+  const combinedGates = new Map<NFAStateId, Map<NFAStateId, LookaroundGate>>();
+  nfas.forEach((nfa, index) => {
+    const stateOffset = offsets[index] ?? 0;
+    for (const [from, outgoing] of LOOKAROUND_GATES.get(nfa) ?? []) {
+      let shifted = combinedGates.get(from + stateOffset);
+      if (shifted === undefined) {
+        shifted = new Map();
+        combinedGates.set(from + stateOffset, shifted);
+      }
+      for (const [to, gate] of outgoing) shifted.set(to + stateOffset, gate);
+    }
+  });
+  LOOKAROUND_GATES.set(combined, combinedGates);
+  return combined;
+}
+
+function isWord(codePoint: number): boolean {
+  return (
+    (codePoint >= 0x30 && codePoint <= 0x39) ||
+    (codePoint >= 0x41 && codePoint <= 0x5a) ||
+    (codePoint >= 0x61 && codePoint <= 0x7a) ||
+    codePoint === 0x5f
+  );
+}
+
+function previousCodePointOffset(value: string, offset: number): number {
+  const previous = offset - 1;
+  if (previous <= 0) return 0;
+  const low = value.charCodeAt(previous);
+  const high = value.charCodeAt(previous - 1);
+  return low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff ? previous - 1 : previous;
+}
+
+function codePointOffsets(value: string, max: number): number[] {
+  const offsets: number[] = [];
+  for (let offset = 0; offset <= max; ) {
+    offsets.push(offset);
+    if (offset === max) break;
+    const codePoint = value.codePointAt(offset);
+    if (codePoint === undefined) break;
+    offset += codePoint > 0xffff ? 2 : 1;
+  }
+  return offsets;
+}
+
+export function compileNFA(ast: RegexAstNode, ruleId?: string, partition?: MintermPartition): NFA {
+  return new ThompsonCompiler(partition).compile(ast, ruleId);
 }
