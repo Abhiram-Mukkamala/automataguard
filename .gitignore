@@ -10,3 +10,4 @@ dist/
 .agents/
 .a11y-history/
 src/ui/.cloudflare/
+.vercel/

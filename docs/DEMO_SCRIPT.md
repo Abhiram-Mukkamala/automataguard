@@ -1,6 +1,6 @@
 # AutomataGuard v2 — 90-Second Live Demo Script
 
-**Live URL:** [https://automataguard.wind-board.workers.dev](https://automataguard.wind-board.workers.dev)  
+**Live URL:** [https://automataguard.vercel.app](https://automataguard.vercel.app)  
 **Repo:** [https://github.com/Abhiram-Mukkamala/automataguard](https://github.com/Abhiram-Mukkamala/automataguard)  
 **Setup:** Incognito Chrome at 100% zoom (`1440x900`), notifications off, `/` (Overview) loaded cleanly.
 
